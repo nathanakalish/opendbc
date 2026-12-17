@@ -111,6 +111,12 @@ _CROSSTREK_LONG: dict = {
   "BRAKE_OFFSET_BP": [8.0, 16.0],  # m/s
   "BRAKE_OFFSET_V": [0.0, 25.0],  # counts
   "BRAKE_OFFSET_FADE_BP": [150.0, 250.0],  # counts of brake demand
+  # Five drives on this law delivered moderate braking at 5-9 m/s 1.11-1.18x what the planner asked, against 0.98-1.03
+  # at 2-5 m/s. About half is the law (the CVT's engine braking deepens there) and half longcontrol's integrator, which
+  # winds up through the 0.6 s delay. 0.87 of the counts brings the asked deceleration back. Faded out toward the floor
+  # in the controller, and blended back to every count by 10 m/s so braking from speed is unchanged.
+  "BRAKE_TAPER_BP": [4.0, 5.0, 9.0, 10.0],  # m/s
+  "BRAKE_TAPER_V": [1.0, 0.87, 0.87, 1.0],
 
   # The G_Sensor reads zero inside about +/-0.15 m/s^2 and some 0.1 short beyond it, against GPS and
   # the comma's own accelerometer, so a reading that moved gets that back. Left on its own it reads

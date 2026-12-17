@@ -235,6 +235,12 @@ class CarController(CarControllerBase, SnGCarController):
                      float(np.interp(accel, [0.0, 0.2], [1.0, 0.0])) * self.shut_frac)
       apply_brake = max(0.0, (brake_zero - accel_ff) * self.p.BRAKE_GAIN)
       apply_brake = max(0.0, apply_brake - brake_offset * float(np.interp(apply_brake, self.p.BRAKE_OFFSET_FADE_BP, [1.0, 0.0])))
+      # Between about 11 and 20 mph the car decelerates harder than asked, so the law gives up a share of its counts
+      # there. The taper fades out as the request nears the floor's blend, which keeps every count it has today.
+      taper = float(np.interp(v_ego_ff, self.p.BRAKE_TAPER_BP, self.p.BRAKE_TAPER_V))
+      apply_brake *= taper + (1.0 - taper) * float(np.interp(accel, [CarControllerParams.ACCEL_MIN + FULL_BRAKE_SPAN,
+                                                                     CarControllerParams.ACCEL_MIN + 2 * FULL_BRAKE_SPAN],
+                                                             [1.0, 0.0]))
       # The planner's floor asks for all the brake there is, which the law leaves up to 70 counts short of
       # BRAKE_MAX on the flat at speed, more uphill. EyeSight's hard stops peak at 578-611.
       apply_brake = max(apply_brake, float(np.interp(accel, [CarControllerParams.ACCEL_MIN,

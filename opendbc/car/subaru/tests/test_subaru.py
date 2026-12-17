@@ -225,3 +225,67 @@ class TestSubaruLaunchCommit(unittest.TestCase):
     out = rig.stop_flag(200)
     assert rig.cc.launch_frames == 0
     assert all(b >= rig.cc.p.HOLD_BRAKE and t == CarControllerParams.THROTTLE_MIN for b, t in out)
+
+
+class TestSubaruBrakeTaper(unittest.TestCase):
+  """Between 5 and 9 m/s the law sends BRAKE_TAPER_V of its counts (route 101 and four October drives delivered moderate
+  braking there 1.11-1.18x what was asked). Nothing changes below 4 m/s, from 10 m/s up, or at the floor."""
+
+  @staticmethod
+  def settle(v_ego, accel, taper=True, grade_pct=0.0, frames=200):
+    rig = LaunchRig(grade_pct, lcs_lag=False)
+    if not taper:
+      rig.cc.p.BRAKE_TAPER_V = [1.0] * len(rig.cc.p.BRAKE_TAPER_V)
+    for _ in range(frames - 1):
+      rig.step(LongCtrlState.pid, accel, v_ego=v_ego)
+    return rig.step(LongCtrlState.pid, accel, v_ego=v_ego)[0]
+
+  def test_moderate_braking_tapered_in_band(self):
+    for v_ego in (5.0, 7.0, 9.0):
+      for accel in (-1.0, -1.75, -2.25):
+        with self.subTest(v_ego=v_ego, accel=accel):
+          base, tapered = self.settle(v_ego, accel, taper=False), self.settle(v_ego, accel)
+          assert base > 100
+          # counts are whole on the bus
+          assert abs(tapered - 0.87 * base) <= 1.0, (base, tapered)
+
+  def test_unchanged_outside_band(self):
+    for v_ego in (1.0, 3.0, 4.0, 10.0, 15.0, 25.0):
+      for accel in (-0.8, -1.75, -2.5):
+        with self.subTest(v_ego=v_ego, accel=accel):
+          assert self.settle(v_ego, accel) == self.settle(v_ego, accel, taper=False)
+
+  def test_blends_between(self):
+    for v_lo, v_hi in ((4.0, 5.0), (9.0, 10.0)):
+      v_ego = (v_lo + v_hi) / 2
+      base, tapered = self.settle(v_ego, -1.75, taper=False), self.settle(v_ego, -1.75)
+      assert 0.87 * base + 1 < tapered < base - 1, (v_ego, base, tapered)
+
+  def test_fades_out_toward_the_floor(self):
+    floor_blend = CarControllerParams.ACCEL_MIN + 0.5  # FULL_BRAKE_SPAN
+    for v_ego in (5.0, 7.0, 9.0):
+      with self.subTest(v_ego=v_ego):
+        # from the floor's blend down, every count is kept, and the floor itself is untouched
+        for accel in (floor_blend, floor_blend - 0.2, CarControllerParams.ACCEL_MIN):
+          assert self.settle(v_ego, accel) == self.settle(v_ego, accel, taper=False)
+        assert self.settle(v_ego, CarControllerParams.ACCEL_MIN) == CarControllerParams.BRAKE_MAX
+        # half way into the fade, half the taper
+        base, tapered = self.settle(v_ego, floor_blend + 0.25, taper=False), self.settle(v_ego, floor_blend + 0.25)
+        assert abs(tapered - (1 - 0.13 / 2) * base) <= 1.0, (base, tapered)
+
+  def test_hold_unchanged(self):
+    rig = LaunchRig(0.0)
+    brake, _ = rig.hold()
+    assert brake >= rig.cc.p.HOLD_BRAKE * 0.95
+    rig_off = LaunchRig(0.0)
+    rig_off.cc.p.BRAKE_TAPER_V = [1.0] * len(rig_off.cc.p.BRAKE_TAPER_V)
+    assert rig_off.hold() == (brake, _)
+
+  def test_taper_on_a_grade(self):
+    # the taper scales the law's counts after the grade term, so a climb or descent keeps its share
+    for grade_pct in (-6.0, 6.0):
+      with self.subTest(grade_pct=grade_pct):
+        base = self.settle(7.0, -1.75, taper=False, grade_pct=grade_pct)
+        tapered = self.settle(7.0, -1.75, grade_pct=grade_pct)
+        assert base > 50
+        assert abs(tapered - 0.87 * base) <= 1.0, (base, tapered)
