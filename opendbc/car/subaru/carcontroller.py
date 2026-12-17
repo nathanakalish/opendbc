@@ -43,6 +43,16 @@ RESUME_HOLD_FRAMES = int(1.0 / DT_CTRL)
 # past VEGO_STOPPING, which reads as moving off and ends the stopping state for good.
 # Moved down by the pose's 0.15 standstill residual with HOLD_BRAKE_RATE_BP.
 HILL_START_MARGIN = 0.15  # m/s^2 of grade term beyond A_COAST at rest
+# The car needs 0.9-1.2 s from a go to turn its wheels, and until VEGO_STOPPING any stop candidate under ACCEL_GO
+# sends the planner back to stopping: the model's stop flag came back 0.40 s into a launch on a 6% climb, with the
+# request still at +0.34, and re-held the car. A go from a latched hold that outlasts LAUNCH_COMMIT_FRAMES keeps its
+# last go request, up to LAUNCH_ACCEL_MAX, in place of anything less until the car reaches VEGO_STOPPING, where every
+# candidate's flag clears, or until LAUNCH_TIMEOUT_FRAMES; the slowest go to 0.3 m/s seen took 1.62 s. A shorter go is
+# chatter behind a creeping lead, 0.03-0.10 s long, and is held as before. A real stop inside the window waits for
+# VEGO_STOPPING too: in simulation the car then traveled 0.25-0.7 m, against 0-0.7 m without the commit.
+LAUNCH_COMMIT_FRAMES = round(0.15 / DT_CTRL)
+LAUNCH_TIMEOUT_FRAMES = round(2.0 / DT_CTRL)
+LAUNCH_ACCEL_MAX = 0.5  # m/s^2, bounds the launch a real stop inside the window gets
 
 # The model drops a distant lead for a few tenths of a second at a time, which flickers the
 # cluster's lead icon. Dash only - the control path still sees the raw signal.
@@ -64,6 +74,8 @@ class CarController(CarControllerBase, SnGCarController):
     self.accel_last = 0.0
     self.rpm_last = None
     self.hold_latched = False
+    self.launch_frames = 0
+    self.launch_accel = 0.0
     self.resume_frames = 0
     self.stood_still = False
     self.lead_hold = 0
@@ -147,11 +159,27 @@ class CarController(CarControllerBase, SnGCarController):
 
     if CC.longActive:
       v_ego_ff = CS.out.vEgo
-      hill_start = (self.stop_hold > 0.0 and not self.hold_latched and actuators.accel >= 0.0 and
+      # Frames since the go that ended a latched hold; see LAUNCH_COMMIT_FRAMES.
+      stop_request = actuators.longControlState == LongCtrlState.stopping
+      if self.launch_frames > 0:
+        self.launch_frames += 1
+        if ((stop_request and self.launch_frames <= LAUNCH_COMMIT_FRAMES) or v_ego_ff >= VEGO_STOPPING or
+            self.launch_frames > LAUNCH_TIMEOUT_FRAMES or CS.out.brakePressed):
+          self.launch_frames = 0
+      launching = self.launch_frames > LAUNCH_COMMIT_FRAMES
+      accel_req = actuators.accel
+      if accel_req >= ACCEL_GO:
+        self.launch_accel = min(accel_req, LAUNCH_ACCEL_MAX)
+      elif launching:
+        # Any request under a go, not only the stopping state: controlsd sends the state from before LongControl's
+        # update, so the stopping ramp's first value arrives tagged pid.
+        accel_req = self.launch_accel
+
+      hill_start = (self.stop_hold > 0.0 and not self.hold_latched and accel_req >= 0.0 and
                     accel_grade > float(np.interp(0.0, self.p.A_COAST_BP, self.p.A_COAST_V)) + HILL_START_MARGIN)
       if hill_start:
-        self.accel_last = actuators.accel
-      accel = rate_limit(actuators.accel, self.accel_last, -ACCEL_RATE_LIMIT, ACCEL_RATE_LIMIT)
+        self.accel_last = accel_req
+      accel = rate_limit(accel_req, self.accel_last, -ACCEL_RATE_LIMIT, ACCEL_RATE_LIMIT)
       self.accel_last = accel
       accel_ff = accel + accel_grade
 
@@ -215,19 +243,21 @@ class CarController(CarControllerBase, SnGCarController):
 
       # shouldStop never reaches CarControl, so the stopping state is the signal, as in gm, honda and
       # toyota. A floor, not a replacement, which would drop the brake while the hold ramps in.
-      stopping = actuators.longControlState == LongCtrlState.stopping and v_ego_ff < VEGO_STOPPING
+      stopping = stop_request and v_ego_ff < VEGO_STOPPING and not launching
       if stopping and CS.out.standstill:
         self.hold_latched = True
-      elif actuators.accel >= ACCEL_GO:
+      elif accel_req >= ACCEL_GO:
         # Once stopped, only a request to go ends it: wheel speed is unsigned, so a rollback reads as
         # moving off and would end the stopping state just when the car needs holding.
+        if self.hold_latched:
+          self.launch_frames = 1
         self.hold_latched = False
       # After an override the planner restarts from aEgo, which reads a rollback as speeding up.
       if v_ego_ff >= VEGO_RESUME_HOLD:
         self.resume_frames = 0
       elif self.resume_frames > 0:
         self.resume_frames -= 1
-        self.hold_latched = self.hold_latched or actuators.accel < 0.0
+        self.hold_latched = self.hold_latched or accel_req < 0.0
       hold = self.p.HOLD_BRAKE if stopping or self.hold_latched else 0.0
       hold_rate = float(np.interp(accel_grade, self.p.HOLD_BRAKE_RATE_BP, self.p.HOLD_BRAKE_RATE_V))
       self.stop_hold = rate_limit(hold, self.stop_hold, -self.p.HOLD_BRAKE_RELEASE * DT_CTRL, hold_rate * DT_CTRL)
@@ -268,6 +298,7 @@ class CarController(CarControllerBase, SnGCarController):
       cruise_brake = np.clip(apply_brake, CarControllerParams.BRAKE_MIN, CarControllerParams.BRAKE_MAX)
     else:
       self.hold_latched = False
+      self.launch_frames = 0
       self.resume_frames = RESUME_HOLD_FRAMES if self.stood_still else 0
       self.accel_last = 0.0
       self.braking = False
