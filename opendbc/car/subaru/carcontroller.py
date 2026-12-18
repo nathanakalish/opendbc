@@ -316,6 +316,8 @@ class CarController(CarControllerBase, SnGCarController):
       cruise_rpm = CarControllerParams.RPM_MIN
       cruise_brake = CarControllerParams.BRAKE_MIN
 
+    CS.es_brake_sent = int(cruise_brake) if self.CP.openpilotLongitudinalControl else 0   # carstate's brake check
+
     if self.brake_tier2:
       self.brake_tier2 = cruise_brake > CarControllerParams.BRAKE_TIER2_OFF
     else:

@@ -1,10 +1,10 @@
 import math
 import unittest
 
-from opendbc.can import CANParser
+from opendbc.can import CANPacker, CANParser
 from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, Bus, DT_CTRL, gen_empty_fingerprint, structs
 from opendbc.car.subaru.carcontroller import LAUNCH_ACCEL_MAX
-from opendbc.car.subaru.carstate import CarState
+from opendbc.car.subaru.carstate import BRAKE_CHECK_FRAMES, BRAKE_CHECK_MIN, CarState
 from opendbc.car.subaru.fingerprints import FW_VERSIONS
 from opendbc.car.subaru.interface import CarInterface
 from opendbc.car.subaru.values import CAR, DBC, CanBus, CarControllerParams
@@ -289,3 +289,100 @@ class TestSubaruBrakeTaper(unittest.TestCase):
         tapered = self.settle(7.0, -1.75, grade_pct=grade_pct)
         assert base > 50
         assert abs(tapered - 0.87 * base) <= 1.0, (base, tapered)
+
+
+class GuardRig:
+  """carstate fed the frames the brake guard reads: wheel speeds, the car's brake pressure, the camera's ES_Brake and
+  the pedals, with es_brake_sent as carcontroller leaves it."""
+
+  def __init__(self):
+    fingerprint = gen_empty_fingerprint()
+    CP = CarInterface.get_params(CAR.SUBARU_IMPREZA_2020, fingerprint, [], alpha_long=True, is_release=False, docs=False)
+    CP_SP = CarInterface.get_params_sp(CP, CAR.SUBARU_IMPREZA_2020, fingerprint, [], alpha_long=True, is_release_sp=False, docs=False)
+    assert CP.openpilotLongitudinalControl
+    self.ci = CarInterface(CP, CP_SP)
+    self.packer = CANPacker(DBC[CP.carFingerprint][Bus.pt])
+    self.nanos = 0
+    self.counter = 0
+
+  def frame(self, v=25.0, pressure=0, sent=0, cam_fault=0, brake=False, gas=False, with_pressure=True):
+    kph = v * 3.6
+    msgs = [self.packer.make_can_msg("Wheel_Speeds", CanBus.main, {"FL": kph, "FR": kph, "RL": kph, "RR": kph,
+                                                                    "COUNTER": self.counter}),
+            self.packer.make_can_msg("ES_Brake", CanBus.camera, {"Cruise_Brake_Fault": cam_fault, "COUNTER": self.counter}),
+            self.packer.make_can_msg("Brake_Status", CanBus.main, {"Brake": int(brake), "COUNTER": self.counter}),
+            self.packer.make_can_msg("Throttle", CanBus.main, {"Throttle_Pedal": 20 if gas else 0, "COUNTER": self.counter})]
+    if with_pressure:
+      msgs.append(self.packer.make_can_msg("Brake_Pressure_L_R", CanBus.main,
+                                           {"Brake_1": pressure, "Brake_2": pressure, "COUNTER": self.counter}))
+    self.counter = (self.counter + 1) % 16
+    self.nanos += int(DT_CTRL * 1e9)
+    self.ci.CS.es_brake_sent = sent
+    cs, _ = self.ci.update([(self.nanos, msgs)])
+    return cs
+
+  def run(self, frames, **kw):
+    return [self.frame(**kw).accFaulted for _ in range(frames)]
+
+
+class TestSubaruBrakeGuard(unittest.TestCase):
+  """Drive 10c (12-18): openpilot came back up mid-drive after Force Offroad and the car ignored every brake request
+  for the rest of the ignition cycle. Either sign latches accFaulted ("Cruise Fault: Restart the Car")."""
+
+  def test_fresh_start_is_clean(self):
+    r = GuardRig()
+    self.assertFalse(any(r.run(300, v=0.0)))
+    self.assertFalse(r.ci.CS.camera_faulted_at_start)
+
+  def test_camera_faulted_at_start_latches(self):
+    r = GuardRig()
+    self.assertTrue(r.run(3, v=30.0, cam_fault=1)[-1])
+    self.assertTrue(all(r.run(200, v=30.0, cam_fault=0)), "stays until restart")
+
+  def test_camera_fault_after_start_is_normal(self):
+    # The camera faults under openpilot long on most drives (45-97% of moving time); only a fault at start counts.
+    r = GuardRig()
+    r.run(10, v=0.0)
+    self.assertFalse(any(r.run(500, v=25.0, cam_fault=1)))
+
+  def test_rolling_start_with_a_healthy_camera_is_clean(self):
+    r = GuardRig()     # a cold boot while rolling (000000f0)
+    self.assertFalse(any(r.run(300, v=4.5)))
+
+  def test_no_pressure_trips_after_half_a_second(self):
+    r = GuardRig()
+    r.run(10)
+    out = r.run(BRAKE_CHECK_FRAMES + 5, sent=BRAKE_CHECK_MIN + 100, pressure=0)
+    self.assertFalse(any(out[:BRAKE_CHECK_FRAMES - 1]))
+    self.assertTrue(out[-1])
+    self.assertTrue(all(r.run(200, sent=0, pressure=0)), "stays until restart")
+
+  def test_braking_that_works_is_clean(self):
+    r = GuardRig()
+    r.run(10)
+    self.assertFalse(any(r.run(500, sent=BRAKE_CHECK_MIN + 300, pressure=40)))
+
+  def test_short_lag_is_clean(self):
+    r = GuardRig()
+    r.run(10)
+    for _ in range(20):
+      self.assertFalse(any(r.run(BRAKE_CHECK_FRAMES - 2, sent=BRAKE_CHECK_MIN, pressure=0)))
+      self.assertFalse(any(r.run(5, sent=BRAKE_CHECK_MIN, pressure=10)))
+
+  def test_not_judged_below_the_floor_slow_or_on_a_pedal(self):
+    # with_pressure=False: the car's pressure message stops after the warm-up, and a stale 0 is not a reading
+    for kw in (dict(sent=BRAKE_CHECK_MIN - 1), dict(sent=600, v=2.0), dict(sent=600, brake=True), dict(sent=600, gas=True),
+               dict(sent=600, with_pressure=False)):
+      r = GuardRig()
+      r.run(10)
+      self.assertFalse(any(r.run(300, pressure=0, **{"v": 25.0, **kw})), kw)
+
+  def test_controller_reports_what_it_sent(self):
+    rig = LaunchRig(0)
+    rig.step(LongCtrlState.pid, -2.0, v_ego=20.0)
+    for _ in range(100):
+      brake, _ = rig.step(LongCtrlState.pid, -2.0, v_ego=20.0)
+    self.assertGreater(brake, BRAKE_CHECK_MIN)
+    self.assertAlmostEqual(rig.ci.CS.es_brake_sent, brake, delta=40)
+    rig.step(LongCtrlState.off, 0.0, v_ego=20.0, long_active=False)
+    self.assertEqual(rig.ci.CS.es_brake_sent, 0)

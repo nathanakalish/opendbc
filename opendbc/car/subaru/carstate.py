@@ -1,6 +1,6 @@
 import copy
 from opendbc.can import CANDefine, CANParser
-from opendbc.car import Bus, structs
+from opendbc.car import Bus, DT_CTRL, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarStateBase
 from opendbc.car.subaru.values import DBC, CanBus, SubaruFlags
@@ -10,6 +10,20 @@ from opendbc.sunnypilot.car.subaru.mads import MadsCarState
 from opendbc.sunnypilot.car.subaru.stop_and_go import SnGCarState
 
 G_SENSOR_TIMEOUT = 100_000_000  # ns, five of its 50 Hz frames
+
+# Drive 10c (12-18): Force Offroad at 67 mph handed the car to the stock camera, which had faulted under openpilot
+# long, and openpilot came back up 5 minutes later still at speed. For the rest of that ignition cycle the car
+# acknowledged every ES_Brake (Brake_Status.ES_Brake) and applied no pressure. Two latches, both reported as
+# accFaulted ("Cruise Fault: Restart the Car") until carstate restarts, which a key cycle does:
+# - At startup the camera already reports Cruise_Brake_Fault. It faults only after openpilot has driven this
+#   ignition cycle: 10c and 10d (both started with no key cycle), none of 34 fresh starts. Speed is not the test:
+#   a cold boot while rolling (000000f0, 4.5 m/s, camera healthy) is safe.
+# - Braking asked for and none applied: ES_Brake at or above BRAKE_CHECK_MIN for 0.5 s while moving with
+#   no pedal, and the car's brake pressure (Brake_Pressure_L_R) reads 0 on both sides. Normal drives (102, 105, 106,
+#   107, 10b) never had 0.1 s of that at 150 counts; 10c had 5.7 s runs at 200.
+BRAKE_CHECK_MIN = 200  # counts, about 1.1 m/s^2 at BRAKE_GAIN
+BRAKE_CHECK_V = 3.0  # m/s
+BRAKE_CHECK_FRAMES = round(0.5 / DT_CTRL)
 
 
 class CarState(CarStateBase, MadsCarState, SnGCarState):
@@ -22,6 +36,12 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
 
     self.angle_rate_calulator = CanSignalRateCalculator(50)
     self.accel_long = None
+
+    # ES_Brake pressure the controller sent last frame (carcontroller.py), for the brake check
+    self.es_brake_sent = 0
+    self.brake_check_frames = 0
+    self.camera_faulted_at_start: bool | None = None
+    self.brakes_unresponsive = False
 
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
     cp = can_parsers[Bus.pt]
@@ -157,14 +177,39 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
     if self.CP.flags & SubaruFlags.SEND_INFOTAINMENT:
       self.es_infotainment_msg = copy.copy(cp_cam.vl["ES_Infotainment"])
 
+    if self.CP.openpilotLongitudinalControl:
+      self.update_brake_guard(ret, cp, cp_cam, cp_wheels)
+
     MadsCarState.update_mads(self, ret, can_parsers)
     SnGCarState.update_sng(self, ret, can_parsers)
 
     return ret, ret_sp
 
+  def update_brake_guard(self, ret, cp, cp_cam, cp_wheels) -> None:
+    if self.camera_faulted_at_start is None and cp_cam.ts_nanos["ES_Brake"]["Cruise_Brake_Fault"] > 0 and \
+       cp_wheels.ts_nanos["Wheel_Speeds"]["FL"] > 0:
+      self.camera_faulted_at_start = bool(cp_cam.vl["ES_Brake"]["Cruise_Brake_Fault"])
+
+    # A pressure older than a few of its frames is unknown, not zero
+    pressure = cp.vl["Brake_Pressure_L_R"]["Brake_1"] + cp.vl["Brake_Pressure_L_R"]["Brake_2"]
+    seen = cp.ts_nanos["Brake_Pressure_L_R"]["Brake_1"]
+    fresh = seen > 0 and cp_wheels.ts_nanos["Wheel_Speeds"]["FL"] - seen < G_SENSOR_TIMEOUT
+    if self.es_brake_sent >= BRAKE_CHECK_MIN and ret.vEgo > BRAKE_CHECK_V and not ret.brakePressed and \
+       not ret.gasPressed and fresh and pressure == 0:
+      self.brake_check_frames += 1
+    else:
+      self.brake_check_frames = 0
+    if self.brake_check_frames >= BRAKE_CHECK_FRAMES:
+      self.brakes_unresponsive = True
+
+    if self.camera_faulted_at_start or self.brakes_unresponsive:
+      ret.accFaulted = True
+
   @staticmethod
   def get_can_parsers(CP, CP_SP):
-    pt_messages = [("G_Sensor", float('nan'))] if CP.openpilotLongitudinalControl else []
+    # Optional (NaN): read only by openpilot long, and never allowed to fail CAN validity
+    pt_messages = [("G_Sensor", float('nan')), ("Brake_Pressure_L_R", float('nan'))] \
+                  if CP.openpilotLongitudinalControl else []
     return {
       Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], pt_messages, CanBus.main),
       Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CanBus.camera),
