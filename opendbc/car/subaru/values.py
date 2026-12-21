@@ -28,14 +28,10 @@ Ecu = CarParams.Ecu
 # shared ceiling for everyone, which is a safety-model change rather than a retune.
 # ---------------------------------------------------------------------------------------------
 _CROSSTREK_LONG: dict = {
-  # The per-car lever on how briskly the car answers a speed-up request. 0.6 railed 17.2% of the
-  # time below 30 mph; 1.2 cleared that above 30 but still railed 36.3% at 10-20 mph and 18.7% at
-  # 20-30. Read off longitudinalPlan, which this does not clip, the demand peaked at 1.52 over a
-  # whole drive and never passed 1.43 in either railing band - it is already bounded by the
-  # planner's own A_CRUISE_MAX_VALS, which peaks at 1.6. Matching that stops the per-car value
-  # shadowing the shared envelope, and stays inside the throttle channel's own speed-dependent
-  # ceiling of 2.0 m/s^2 - see THROTTLE_MAX_BP / THROTTLE_MAX_V.
-  "ACCEL_MAX": 1.6,  # m/s^2
+  # The per-car cap on a speed-up request: the 2.0 m/s^2 that the throttle ceiling below and the panda allow. It was 1.6
+  # until 12-21, matched to a planner envelope (A_CRUISE_MAX_VALS) that the planner no longer has. With 1.6, pull-aways
+  # behind a lead asked for up to 1.9 and were cut.
+  "ACCEL_MAX": 2.0,  # m/s^2
   # The count that yields 2.0 m/s^2 at each speed, which is the same curve the panda enforces in
   # SUBARU_MAX_GAS_LOOKUP (opendbc/safety/modes/subaru.h). A flat ceiling cannot bound acceleration
   # here, because the throttle needed merely to hold a speed rises with it, so the headroom above

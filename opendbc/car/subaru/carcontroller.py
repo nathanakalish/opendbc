@@ -28,6 +28,15 @@ GRADE_FF_MAX = 1.5  # m/s^2
 # planner's own jerk budget, so it shapes nothing in normal driving and only catches
 # discontinuities such as the longActive rising edge.
 ACCEL_RATE_LIMIT = 4.0 * DT_CTRL  # m/s^2 per frame
+# Brake onset (12-21). Below zero the request falls at BRAKE_ONSET_RATE unless it asks for firm braking, where the whole
+# backstop applies again, so an emergency is as quick as before. For BRAKE_ONSET_OVERRIDE_FRAMES after the driver's
+# gas the onset is slower still: the planner keeps asking for the brakes under an override (up to -1.8 m/s^2 with a lead
+# close ahead), and all of it landed within 0.4 s of the foot coming off, 200-290 counts. 12 of 62 releases on the first
+# 12-21 afternoon drive put on more than 80 counts within half a second.
+BRAKE_ONSET_ACCEL_BP = [-2.6, -1.6]  # m/s^2, the request
+BRAKE_ONSET_RATE = 2.0  # m/s^3
+BRAKE_ONSET_RATE_OVERRIDE = 1.5  # m/s^3
+BRAKE_ONSET_OVERRIDE_FRAMES = round(1.5 / DT_CTRL)
 
 # How far above ACCEL_MIN the brake starts blending toward BRAKE_MAX. Narrow enough that the law
 # commands more until the last 0.1 m/s^2, so only a request at the floor changes.
@@ -87,6 +96,7 @@ class CarController(CarControllerBase, SnGCarController):
     self.grade = FirstOrderFilter(0.0, 0.5, DT_CTRL)
 
     self.accel_last = 0.0
+    self.long_frames = 0  # since speed control last took over
     self.rpm_last = None
     self.hold_latched = False
     self.launch_frames = 0
@@ -197,7 +207,12 @@ class CarController(CarControllerBase, SnGCarController):
                     accel_grade > float(np.interp(0.0, self.p.A_COAST_BP, self.p.A_COAST_V)) + HILL_START_MARGIN)
       if hill_start:
         self.accel_last = accel_req
-      accel = rate_limit(accel_req, self.accel_last, -ACCEL_RATE_LIMIT, ACCEL_RATE_LIMIT)
+      self.long_frames += 1
+      onset = BRAKE_ONSET_RATE_OVERRIDE if self.long_frames <= BRAKE_ONSET_OVERRIDE_FRAMES else BRAKE_ONSET_RATE
+      down = ACCEL_RATE_LIMIT
+      if self.accel_last <= 0.0:
+        down = float(np.interp(accel_req, BRAKE_ONSET_ACCEL_BP, [ACCEL_RATE_LIMIT, onset * DT_CTRL]))
+      accel = rate_limit(accel_req, self.accel_last, -down, ACCEL_RATE_LIMIT)
       self.accel_last = accel
       self.accel_hist.append(accel)
       if len(self.accel_hist) == self.accel_hist.maxlen and v_ego_ff >= LONG_KP_MIN_SPEED and not stop_request:
@@ -333,6 +348,7 @@ class CarController(CarControllerBase, SnGCarController):
       self.launch_frames = 0
       self.resume_frames = RESUME_HOLD_FRAMES if self.stood_still else 0
       self.accel_last = 0.0
+      self.long_frames = 0
       self.braking = False
       self.coasting = False
       self.shut_frac = 0.0

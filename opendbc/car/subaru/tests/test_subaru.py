@@ -3,7 +3,8 @@ import unittest
 
 from opendbc.can import CANPacker, CANParser
 from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, Bus, DT_CTRL, gen_empty_fingerprint, structs
-from opendbc.car.subaru.carcontroller import LAUNCH_ACCEL_MAX, LONG_KP, LONG_KP_DELAY_S, LONG_KP_MAX
+from opendbc.car.subaru.carcontroller import (ACCEL_RATE_LIMIT, BRAKE_ONSET_OVERRIDE_FRAMES, BRAKE_ONSET_RATE, BRAKE_ONSET_RATE_OVERRIDE,
+                                              LAUNCH_ACCEL_MAX, LONG_KP, LONG_KP_DELAY_S, LONG_KP_MAX)
 from opendbc.car.subaru.carstate import BRAKE_CHECK_FRAMES, BRAKE_CHECK_MIN, CarState
 from opendbc.car.subaru.fingerprints import FW_VERSIONS
 from opendbc.car.subaru.interface import CarInterface
@@ -291,6 +292,47 @@ class TestSubaruLongCorrection(unittest.TestCase):
     for _ in range(250):
       rig.step(LongCtrlState.pid, 0.8, v_ego=15.0, a_ego=0.3)
     self.assertAlmostEqual(rig.cc.long_corr, LONG_KP * 0.5, places=4)
+
+
+class TestSubaruBrakeOnset(unittest.TestCase):
+  """12-21: the brake comes on more gently, most of all after the driver's gas; firm requests keep the full rate."""
+
+  @staticmethod
+  def frames_to(rig, accel, v_ego=15.0):
+    for i in range(1, 400):
+      rig.step(LongCtrlState.pid, accel, v_ego=v_ego)
+      if abs(rig.cc.accel_last - accel) < 1e-6:
+        return i
+    raise AssertionError("never reached")
+
+  @staticmethod
+  def after_override(settled_frames=0):
+    rig = LaunchRig(0.0, lcs_lag=False)
+    rig.step(LongCtrlState.off, 0.0, v_ego=15.0, long_active=False)
+    for _ in range(settled_frames):
+      rig.step(LongCtrlState.pid, 0.0, v_ego=15.0)
+    return rig
+
+  def test_after_the_gas(self):
+    self.assertAlmostEqual(self.frames_to(self.after_override(), -1.5) * DT_CTRL, 1.5 / BRAKE_ONSET_RATE_OVERRIDE, delta=0.02)
+
+  def test_while_engaged(self):
+    rig = self.after_override(BRAKE_ONSET_OVERRIDE_FRAMES)
+    self.assertAlmostEqual(self.frames_to(rig, -1.5) * DT_CTRL, 1.5 / BRAKE_ONSET_RATE, delta=0.02)
+
+  def test_firm_braking_is_as_quick_as_before(self):
+    for accel in (-2.6, -3.5):
+      with self.subTest(accel=accel):
+        self.assertAlmostEqual(self.frames_to(self.after_override(), accel), -accel / ACCEL_RATE_LIMIT, delta=1.01)
+
+  def test_throttle_still_drops_and_brake_still_releases_at_the_backstop(self):
+    rig = self.after_override(BRAKE_ONSET_OVERRIDE_FRAMES)
+    self.frames_to(rig, 1.2)
+    rig.step(LongCtrlState.pid, -1.0, v_ego=15.0)
+    self.assertAlmostEqual(rig.cc.accel_last, 1.2 - ACCEL_RATE_LIMIT, places=6)
+    self.frames_to(rig, -1.0)
+    rig.step(LongCtrlState.pid, 0.0, v_ego=15.0)
+    self.assertAlmostEqual(rig.cc.accel_last, -1.0 + ACCEL_RATE_LIMIT, places=6)
 
 
 class TestSubaruThrottleCeilingAndRatio(unittest.TestCase):
