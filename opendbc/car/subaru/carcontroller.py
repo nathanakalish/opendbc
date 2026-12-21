@@ -1,4 +1,6 @@
 import math
+from collections import deque
+
 import numpy as np
 from opendbc.can import CANPacker
 from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, Bus, DT_CTRL, make_tester_present_msg, rate_limit, structs
@@ -54,6 +56,19 @@ LAUNCH_COMMIT_FRAMES = round(0.15 / DT_CTRL)
 LAUNCH_TIMEOUT_FRAMES = round(2.0 / DT_CTRL)
 LAUNCH_ACCEL_MAX = 0.5  # m/s^2, bounds the launch a real stop inside the window gets
 
+# Proportional correction against what was asked LONG_KP_DELAY_S ago (12-21). openpilot's longitudinal PID is integral-only
+# (longcontrol.py passes kp 0 for every car), so a shortfall of 0.3 m/s^2 took about 4 s to close at ki 0.25. The car
+# answers a request about 0.45 s after it is made (median over 159 min of port longitudinal), so aEgo is compared with
+# the request from then: the car's own lag is left alone and only what is still missing after it is corrected. Gain
+# margin about 2.5 against a pure delay. Kept in the port, not in openpilot's longcontrol (Nathan, 12-21).
+LONG_KP = 0.4
+LONG_KP_MAX = 0.3  # m/s^2
+LONG_KP_DELAY_S = 0.45
+LONG_KP_MIN_SPEED = 3.0  # m/s; below this the launch, creep and hold logic own the request
+# Smooths aEgo's frame-to-frame noise out of the throttle: over the archive, about 20% of cruising frames would move the
+# raw correction by more than 0.1 m/s^2 (about 130 counts at speed).
+LONG_KP_RC = 0.15  # s
+
 # The model drops a distant lead for a few tenths of a second at a time, which flickers the
 # cluster's lead icon. Dash only - the control path still sees the raw signal.
 LEAD_HOLD_FRAMES = int(1.0 / DT_CTRL)
@@ -83,6 +98,9 @@ class CarController(CarControllerBase, SnGCarController):
     self.coasting = False
     self.shut_frac = 0.0
     self.stop_hold = 0.0
+    self.accel_hist: deque = deque(maxlen=round(LONG_KP_DELAY_S / DT_CTRL) + 1)
+    self.long_corr = 0.0
+    self.long_corr_f = FirstOrderFilter(0.0, LONG_KP_RC, DT_CTRL)
 
     self.p = CarControllerParams(CP)
     self.packer = CANPacker(DBC[CP.carFingerprint][Bus.pt])
@@ -181,7 +199,14 @@ class CarController(CarControllerBase, SnGCarController):
         self.accel_last = accel_req
       accel = rate_limit(accel_req, self.accel_last, -ACCEL_RATE_LIMIT, ACCEL_RATE_LIMIT)
       self.accel_last = accel
-      accel_ff = accel + accel_grade
+      self.accel_hist.append(accel)
+      if len(self.accel_hist) == self.accel_hist.maxlen and v_ego_ff >= LONG_KP_MIN_SPEED and not stop_request:
+        raw = float(np.clip(LONG_KP * (self.accel_hist[0] - CS.out.aEgo), -LONG_KP_MAX, LONG_KP_MAX))
+        self.long_corr = float(self.long_corr_f.update(raw))
+      else:
+        self.long_corr_f.x = 0.0
+        self.long_corr = 0.0
+      accel_ff = accel + accel_grade + self.long_corr
 
       # The camera sends THROTTLE_MIN or at least THROTTLE_INACTIVE, never anything between, and the
       # open branch's floor decelerates HANDOFF_BIAS less than a shut throttle. So the brake starts at
@@ -222,7 +247,8 @@ class CarController(CarControllerBase, SnGCarController):
       if not self.coasting:
         # Below about 2200 counts the camera holds the ratio near RPM_COAST instead of tracking.
         rpm_hold = float(np.interp(v_ego_ff, self.p.RPM_HOLD_BP, self.p.RPM_HOLD_V))
-        apply_rpm = max(rpm_hold + (apply_throttle - thr_hold) * self.p.RPM_PER_THROTTLE, rpm_coast)
+        rpm_slope = float(np.interp(v_ego_ff, self.p.RPM_PER_THROTTLE_BP, self.p.RPM_PER_THROTTLE_V))
+        apply_rpm = max(rpm_hold + (apply_throttle - thr_hold) * rpm_slope, rpm_coast)
 
       # The brake's zero follows the throttle's deceleration as it arrives, not as it is commanded,
       # so neither a shut nor a re-open steps the brake ahead of the car.
@@ -311,6 +337,9 @@ class CarController(CarControllerBase, SnGCarController):
       self.coasting = False
       self.shut_frac = 0.0
       self.stop_hold = 0.0
+      self.accel_hist.clear()
+      self.long_corr_f.x = 0.0
+      self.long_corr = 0.0
       self.rpm_last = None      # so the slew limit starts from the map, not a stale command
       cruise_throttle = CarControllerParams.THROTTLE_INACTIVE
       cruise_rpm = CarControllerParams.RPM_MIN

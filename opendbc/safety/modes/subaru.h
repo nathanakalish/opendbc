@@ -152,12 +152,15 @@ static bool subaru_tx_hook(const CANPacket_t *msg) {
   // +3.96 m/s^2 from a standstill while allowing only +0.77 at 65 mph: far too loose where the car
   // is most able to lunge, and too tight where it needs authority on a grade.
   //
-  // Each point is the count that yields 2.0 m/s^2 at that speed, from throttle-above-hold regressed
-  // on achieved acceleration on a 2021 Crosstrek. The curve is piecewise-linear and every segment
-  // sits at or below the measured envelope, so no speed in between exceeds 2.0 either.
+  // Each point is at or under the count that yields 2.0 m/s^2 at that speed on a 2021 Crosstrek.
+  // Refit 12-21 against the car's G sensor, which reads acceleration plus grade: the first fit used
+  // achieved acceleration alone, so climbs in its data made the engine look stronger than it is, and
+  // its curve delivered only 1.3-1.5 m/s^2 at 20-30 mph and 0.9-1.2 at 30-60. Fitted 2.0 counts:
+  // 3312 at 6.5 m/s, 3635 at 9.5, 3957 at 12.5, beyond 4100 from about 14. Unchanged up to 6.5 m/s,
+  // where launches live; every segment sits at or below the fit, so no speed between exceeds 2.0.
   const struct lookup_t SUBARU_MAX_GAS_LOOKUP = {
-    {0.f, 15.f, 29.f},           // m/s
-    {2618.f, 3514.f, 4250.f},    // counts yielding +2.0 m/s^2
+    {0.f, 6.5f, 13.5f},          // m/s
+    {2618.f, 3006.f, 4100.f},    // counts yielding at most +2.0 m/s^2
   };
 
   // Fudged upward by 1 m/s, and taken from the highest recent sample rather than the lowest, for
@@ -167,7 +170,7 @@ static bool subaru_tx_hook(const CANPacket_t *msg) {
   // than clipping it, so the car loses longitudinal for that cycle.
   const float fudged_speed = vehicle_speed_ms(safety.vehicle_speed.max) + 1.0f;
 
-  // 4100 is the absolute ceiling, and above roughly 26 m/s it is what binds rather than the curve.
+  // 4100 is the absolute ceiling, and above 13.5 m/s (12.5 m/s read, with the fudge) it is what binds.
   // Stock EyeSight commands up to 4100 on this car and has been logged slightly above it, so this
   // is not openpilot asking for more authority than the OEM system uses; it is the point past
   // which we decline to follow it.

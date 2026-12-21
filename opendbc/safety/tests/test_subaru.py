@@ -127,8 +127,8 @@ class TestSubaruLongitudinalSafetyBase(TestSubaruSafetyBase, common.Longitudinal
   # Mirrors SUBARU_MAX_GAS_LOOKUP in opendbc/safety/modes/subaru.h. The gas ceiling is speed
   # dependent, so there is no single MAX_GAS: the generic limit test gets whatever the curve allows
   # at the speed that test runs at, which is a standstill.
-  MAX_GAS_BP = [0., 15., 29.]
-  MAX_GAS_V = [2618., 3514., 4250.]
+  MAX_GAS_BP = [0., 6.5, 13.5]
+  MAX_GAS_V = [2618., 3006., 4100.]
   ABSOLUTE_MAX_GAS = 4100
 
   MIN_BRAKE = 0
@@ -145,7 +145,10 @@ class TestSubaruLongitudinalSafetyBase(TestSubaruSafetyBase, common.Longitudinal
 
   @classmethod
   def _max_gas_at(cls, speed):
-    """What the safety model should allow at `speed` m/s, including its 1 m/s upward fudge."""
+    """What the safety model should allow at `speed` m/s, including its 1 m/s upward fudge. The speed is taken as the
+    panda reads it back from Wheel_Speeds (0.057 kph a count): on the 6.5-13.5 m/s segment a count is about 2.5 throttle
+    counts, so the exact speed would be off by one."""
+    speed = round(speed * CV.MS_TO_KPH / 0.057) * 0.057 * CV.KPH_TO_MS
     y = np.interp(speed + 1., cls.MAX_GAS_BP, cls.MAX_GAS_V)
     return min(int(y), cls.ABSOLUTE_MAX_GAS)
 

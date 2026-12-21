@@ -43,8 +43,13 @@ _CROSSTREK_LONG: dict = {
   # m/s^2 from rest and only +0.77 at 65 mph, which is why hills felt dead.
   # The panda evaluates this same curve one m/s further along, so a command clipped here is always
   # inside what the safety model will accept rather than sitting exactly on its edge.
-  "THROTTLE_MAX_BP": [0.0,  15.0, 29.0],  # m/s
-  "THROTTLE_MAX_V": [2618, 3514, 4250],  # counts
+  # Refit 12-21 against the car's G sensor (acceleration plus grade, so climbs and descents no longer bias it): the old
+  # points [2618, 3514, 4250] at [0, 15, 29] m/s delivered 1.3-1.5 m/s^2 at 20-30 mph and 0.9-1.2 at 30-60, and pinned
+  # the throttle on 54% of accelerating climbs. Fitted counts for 2.0: 3312 at 6.5 m/s, 3635 at 9.5, 3957 at 12.5,
+  # past 4100 from about 14. Three points (the panda's lookup_t has three): unchanged up to 6.5 m/s, where launches
+  # live, then up to 4100 at 13.5 m/s, staying at or under the fitted 2.0 counts in between.
+  "THROTTLE_MAX_BP": [0.0,  6.5, 13.5],  # m/s
+  "THROTTLE_MAX_V": [2618, 3006, 4100],  # counts
 
   # Deceleration a shut throttle makes on its own, gravity-free; positive at a crawl, where converter
   # creep pushes the car. From coastdowns, within 0.05 m/s^2 of the camera's own zero-brake frames.
@@ -90,7 +95,11 @@ _CROSSTREK_LONG: dict = {
   # The ratio request tracks the throttle, so it is fitted command on command.
   "RPM_HOLD_BP": [0.0,  0.5,  1.1,  1.8,  2.6,  5.7,  8.3, 11.5, 14.5, 17.8, 20.5, 23.3, 26.4, 29.9, 33.2],
   "RPM_HOLD_V": [100,  336,  578,  907, 1061, 1094, 1202, 1221, 1265, 1349, 1435, 1592, 1756, 2006, 2146],
-  "RPM_PER_THROTTLE": 0.64,
+  # Ratio request per throttle count above hold, by speed. 0.64 everywhere until 12-21; at 51-65 mph the camera asks
+  # 0.81-1.01 (its own commands, 12-06 to 12-16), and there the port needed 5-12% more counts per m/s^2 than the camera
+  # with 85-300 rpm less. Unchanged elsewhere.
+  "RPM_PER_THROTTLE_BP": [21.5, 24.5, 27.5, 31.0],  # m/s
+  "RPM_PER_THROTTLE_V": [0.64, 0.87, 0.92, 0.64],
   # What the camera requests with the throttle shut.
   "RPM_COAST_BP": [0.0, 0.22, 0.52, 1.11, 1.84, 2.58, 5.09, 11.32, 19.54, 23.87, 28.9],
   "RPM_COAST_V": [100,  207,  336,  578,  907, 1061, 1073,  1108,  1128,  1369,  1614],

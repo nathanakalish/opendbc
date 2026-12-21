@@ -3,7 +3,7 @@ import unittest
 
 from opendbc.can import CANPacker, CANParser
 from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, Bus, DT_CTRL, gen_empty_fingerprint, structs
-from opendbc.car.subaru.carcontroller import LAUNCH_ACCEL_MAX
+from opendbc.car.subaru.carcontroller import LAUNCH_ACCEL_MAX, LONG_KP, LONG_KP_DELAY_S, LONG_KP_MAX
 from opendbc.car.subaru.carstate import BRAKE_CHECK_FRAMES, BRAKE_CHECK_MIN, CarState
 from opendbc.car.subaru.fingerprints import FW_VERSIONS
 from opendbc.car.subaru.interface import CarInterface
@@ -35,7 +35,8 @@ class LaunchRig:
     assert CP.openpilotLongitudinalControl
     self.ci = CarInterface(CP, CP_SP)
     self.ci.update([])  # the camera's message copies the ES builders forward
-    self.cp = CANParser(DBC[CP.carFingerprint][Bus.pt], [("ES_Brake", 20), ("ES_Distance", 20)], CanBus.main)
+    self.cp = CANParser(DBC[CP.carFingerprint][Bus.pt], [("ES_Brake", 20), ("ES_Distance", 20), ("ES_Status", 20)],
+                        CanBus.main)
     self.accel_long = ACCELERATION_DUE_TO_GRAVITY * math.sin(math.atan(grade_pct / 100))
     self.nanos = 0
     self.lcs_lag = lcs_lag
@@ -45,15 +46,18 @@ class LaunchRig:
   def cc(self):
     return self.ci.CC
 
-  def step(self, lcs, accel, v_ego=0.0, brake_pressed=False, long_active=True):
+  def step(self, lcs, accel, v_ego=0.0, brake_pressed=False, long_active=True, a_ego=None):
+    """a_ego: the car's measured acceleration. Moving, it defaults to the request (the car delivers what is asked, so the
+    proportional correction stays out of the way); at a standstill, 0. The accelerometer reads it plus the grade."""
     CS = structs.CarState()
     CS.vEgo = v_ego
     CS.vEgoRaw = v_ego
     CS.standstill = v_ego == 0.0
     CS.brakePressed = brake_pressed
+    CS.aEgo = (accel if v_ego > 0.0 else 0.0) if a_ego is None else a_ego
     self.ci.CS.out = CS
     assert isinstance(self.ci.CS, CarState)
-    self.ci.CS.accel_long = self.accel_long
+    self.ci.CS.accel_long = self.accel_long + CS.aEgo
 
     CC = structs.CarControl()
     CC.enabled = long_active
@@ -66,6 +70,10 @@ class LaunchRig:
     self.nanos += int(DT_CTRL * 1e9)
     self.cp.update([(self.nanos, can_sends)])
     return self.cp.vl["ES_Brake"]["Brake_Pressure"], self.cp.vl["ES_Distance"]["Cruise_Throttle"]
+
+  @property
+  def rpm(self):
+    return self.cp.vl["ES_Status"]["Cruise_RPM"]
 
   def hold(self, frames=300):
     # stopping ramps the request to stopAccel at 1 m/s^3, as longcontrol does
@@ -225,6 +233,97 @@ class TestSubaruLaunchCommit(unittest.TestCase):
     out = rig.stop_flag(200)
     assert rig.cc.launch_frames == 0
     assert all(b >= rig.cc.p.HOLD_BRAKE and t == CarControllerParams.THROTTLE_MIN for b, t in out)
+
+
+class TestSubaruLongCorrection(unittest.TestCase):
+  """12-21: a proportional correction against the request from LONG_KP_DELAY_S ago (openpilot's PID is integral-only)."""
+  DELAY = round(LONG_KP_DELAY_S / DT_CTRL)
+
+  def drive(self, frames, accel, a_ego, v_ego=15.0, lcs=LongCtrlState.pid, rig=None):
+    rig = rig or LaunchRig(0.0, lcs_lag=False)
+    for i in range(frames):
+      out = rig.step(lcs, accel(i) if callable(accel) else accel, v_ego=v_ego,
+                     a_ego=a_ego(i) if callable(a_ego) else a_ego)
+    return rig, out
+
+  def test_corrects_a_lasting_shortfall(self):
+    rig, (_, thr) = self.drive(200, 0.8, 0.3)
+    self.assertAlmostEqual(rig.cc.long_corr, LONG_KP * 0.5, places=4)
+    _, (_, thr_ok) = self.drive(200, 0.8, 0.8)
+    self.assertGreater(thr, thr_ok)
+
+  def test_trims_an_overshoot(self):
+    rig, _ = self.drive(200, 0.5, 0.9)
+    self.assertAlmostEqual(rig.cc.long_corr, LONG_KP * -0.4, places=4)
+
+  def test_leaves_the_cars_own_lag_alone(self):
+    # the request steps to 0.8 and reaches the car through ACCEL_RATE_LIMIT (0.04 a frame); the car follows that
+    # ramp LONG_KP_DELAY_S later, as it does on the road: the correction stays out of it
+    worst = 0.0
+    rig = LaunchRig(0.0, lcs_lag=False)
+    for i in range(300):
+      rig.step(LongCtrlState.pid, 0.0 if i < 50 else 0.8, v_ego=15.0,
+               a_ego=min(max((i - 50 - self.DELAY) * 0.04, 0.0), 0.8))
+      worst = max(worst, abs(rig.cc.long_corr))
+    self.assertLess(worst, 0.02)
+    self.assertAlmostEqual(rig.cc.long_corr, 0.0, places=6)
+
+  def test_clipped(self):
+    rig, _ = self.drive(300, 1.0, -1.0)
+    self.assertAlmostEqual(rig.cc.long_corr, LONG_KP_MAX, places=4)
+    self.assertLessEqual(rig.cc.long_corr, LONG_KP_MAX)
+    rig, _ = self.drive(300, -1.0, 1.0)
+    self.assertAlmostEqual(rig.cc.long_corr, -LONG_KP_MAX, places=4)
+
+  def test_off_at_a_crawl_and_while_stopping(self):
+    rig, _ = self.drive(200, 0.8, 0.0, v_ego=2.0)
+    self.assertEqual(rig.cc.long_corr, 0.0)
+    rig, _ = self.drive(200, -0.8, 0.0, v_ego=5.0, lcs=LongCtrlState.stopping)
+    self.assertEqual(rig.cc.long_corr, 0.0)
+
+  def test_waits_for_a_full_history_after_engaging(self):
+    rig, _ = self.drive(200, 0.8, 0.3)
+    rig.step(LongCtrlState.off, 0.0, v_ego=15.0, long_active=False)
+    self.assertEqual(len(rig.cc.accel_hist), 0)
+    for _ in range(self.DELAY):
+      rig.step(LongCtrlState.pid, 0.8, v_ego=15.0, a_ego=0.3)
+      self.assertEqual(rig.cc.long_corr, 0.0)
+    for _ in range(250):
+      rig.step(LongCtrlState.pid, 0.8, v_ego=15.0, a_ego=0.3)
+    self.assertAlmostEqual(rig.cc.long_corr, LONG_KP * 0.5, places=4)
+
+
+class TestSubaruThrottleCeilingAndRatio(unittest.TestCase):
+  """12-21: the throttle ceiling refit (mirrored by the panda) and the ratio request's slope by speed."""
+
+  @staticmethod
+  def settle(v_ego, accel, rig=None, frames=400):
+    rig = rig or LaunchRig(0.0, lcs_lag=False)
+    for _ in range(frames):
+      out = rig.step(LongCtrlState.pid, accel, v_ego=v_ego)
+    return rig, out[1]
+
+  def test_ceiling_points(self):
+    for v_ego, limit in ((0.5, 2618 + (3006 - 2618) * 0.5 / 6.5), (6.5, 3006), (10.0, 3553), (13.5, 4100), (25.0, 4100)):
+      with self.subTest(v_ego=v_ego):
+        _, thr = self.settle(v_ego, 3.0)
+        self.assertEqual(thr, round(limit))
+
+  def test_ceiling_matches_the_panda(self):
+    p = CarControllerParams(LaunchRig(0.0).ci.CP)
+    self.assertEqual((p.THROTTLE_MAX_BP, p.THROTTLE_MAX_V), ([0.0, 6.5, 13.5], [2618, 3006, 4100]))
+
+  def test_ratio_slope_by_speed(self):
+    for v_ego, raised in ((15.0, False), (20.0, False), (25.0, True), (27.5, True), (33.0, False)):
+      with self.subTest(v_ego=v_ego):
+        rig, _ = self.settle(v_ego, 0.8)
+        old = LaunchRig(0.0, lcs_lag=False)
+        old.cc.p.RPM_PER_THROTTLE_V = [0.64] * len(old.cc.p.RPM_PER_THROTTLE_V)
+        old, _ = self.settle(v_ego, 0.8, rig=old)
+        if raised:
+          self.assertGreater(rig.rpm, old.rpm + 50)
+        else:
+          self.assertEqual(rig.rpm, old.rpm)
 
 
 class TestSubaruBrakeTaper(unittest.TestCase):
