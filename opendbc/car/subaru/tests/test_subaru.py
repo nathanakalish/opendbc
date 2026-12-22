@@ -273,8 +273,25 @@ class TestSubaruLongCorrection(unittest.TestCase):
     rig, _ = self.drive(300, 1.0, -1.0)
     self.assertAlmostEqual(rig.cc.long_corr, LONG_KP_MAX, places=4)
     self.assertLessEqual(rig.cc.long_corr, LONG_KP_MAX)
-    rig, _ = self.drive(300, -1.0, 1.0)
+    rig, _ = self.drive(300, 0.1, 1.5)
     self.assertAlmostEqual(rig.cc.long_corr, -LONG_KP_MAX, places=4)
+
+  def test_off_while_braking(self):
+    for a_ego in (0.0, -2.0):
+      with self.subTest(a_ego=a_ego):
+        rig, _ = self.drive(300, -1.0, a_ego)
+        self.assertAlmostEqual(rig.cc.long_corr, 0.0, places=6)
+
+  def test_bumps_in_the_measurement_barely_move_the_brake(self):
+    # a 1 Hz swing of 0.4 m/s^2 in aEgo that the car's accelerometer does not see, around a steady -1.0 request at speed
+    rig, brake = LaunchRig(0.0, lcs_lag=False), []
+    for i in range(1000):
+      swing = 0.4 * math.sin(2 * math.pi * i * DT_CTRL)
+      rig.accel_long = -swing
+      out = rig.step(LongCtrlState.pid, -1.0, v_ego=25.0, a_ego=-1.0 + swing)
+      if i >= 600:
+        brake.append(out[0])
+    self.assertLess((max(brake) - min(brake)) / 2, 0.4 * 0.17 * 185)
 
   def test_off_at_a_crawl_and_while_stopping(self):
     rig, _ = self.drive(200, 0.8, 0.0, v_ego=2.0)

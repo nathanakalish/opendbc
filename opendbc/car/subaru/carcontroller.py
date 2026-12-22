@@ -77,6 +77,15 @@ LONG_KP_MIN_SPEED = 3.0  # m/s; below this the launch, creep and hold logic own 
 # Smooths aEgo's frame-to-frame noise out of the throttle: over the archive, about 20% of cruising frames would move the
 # raw correction by more than 0.1 m/s^2 (about 130 counts at speed).
 LONG_KP_RC = 0.15  # s
+# Throttle side only (12-21, evening): under braking the correction chased the bumps in aEgo and came back through the
+# car's 0.45 s delay, a slow wave in the brakes from highway speed. On the same logged inputs it raised the brake
+# command's swing around its own trend from 11 to 16 counts, and the brakes never needed it: before it they delivered
+# what was asked. Gone by a request of -0.3 m/s^2.
+LONG_KP_ACCEL_BP = [-0.3, 0.0]  # m/s^2, the request: none, all
+# The slope estimate takes aEgo's bumps too. A second instead of half while braking at speed takes them out.
+GRADE_RC = 0.5  # s
+GRADE_RC_BRAKING = 1.0  # s
+GRADE_RC_BRAKING_MIN_SPEED = 8.0  # m/s; stops, holds and launches keep the quick one
 
 # The model drops a distant lead for a few tenths of a second at a time, which flickers the
 # cluster's lead icon. Dash only - the control path still sees the raw signal.
@@ -93,7 +102,7 @@ class CarController(CarControllerBase, SnGCarController):
     self.steer_rate_counter = 0
 
     # Either source is noisy enough to chatter the throttle; grade changes slowly.
-    self.grade = FirstOrderFilter(0.0, 0.5, DT_CTRL)
+    self.grade = FirstOrderFilter(0.0, GRADE_RC, DT_CTRL)
 
     self.accel_last = 0.0
     self.long_frames = 0  # since speed control last took over
@@ -134,6 +143,7 @@ class CarController(CarControllerBase, SnGCarController):
     # climb the integrator has to unwind after every engagement and stop.
     accel_grade = 0.0
     if self.CP.openpilotLongitudinalControl:
+      self.grade.update_alpha(GRADE_RC_BRAKING if self.braking and CS.out.vEgo > GRADE_RC_BRAKING_MIN_SPEED else GRADE_RC)
       if CS.accel_long is not None:
         accel_long = CS.accel_long
         if accel_long != 0.0:
@@ -217,6 +227,7 @@ class CarController(CarControllerBase, SnGCarController):
       self.accel_hist.append(accel)
       if len(self.accel_hist) == self.accel_hist.maxlen and v_ego_ff >= LONG_KP_MIN_SPEED and not stop_request:
         raw = float(np.clip(LONG_KP * (self.accel_hist[0] - CS.out.aEgo), -LONG_KP_MAX, LONG_KP_MAX))
+        raw *= float(np.interp(accel, LONG_KP_ACCEL_BP, [0.0, 1.0]))
         self.long_corr = float(self.long_corr_f.update(raw))
       else:
         self.long_corr_f.x = 0.0
