@@ -3,12 +3,25 @@ from opendbc.car.disable_ecu import disable_ecu
 from opendbc.car.interfaces import CarInterfaceBase
 from opendbc.car.subaru.carcontroller import CarController
 from opendbc.car.subaru.carstate import CarState
+from opendbc.car.subaru.impreza_2020 import carcontroller as impreza_2020_carcontroller, carstate as impreza_2020_carstate, tuning as impreza_2020
 from opendbc.car.subaru.values import CAR, GLOBAL_ES_ADDR, SubaruFlags, SubaruSafetyFlags
 
 
 class CarInterface(CarInterfaceBase):
   CarState = CarState
   CarController = CarController
+
+  def __init__(self, CP: structs.CarParams):
+    if CP.carFingerprint == CAR.SUBARU_IMPREZA_2020:
+      self.CarState = impreza_2020_carstate.CarState
+      self.CarController = impreza_2020_carcontroller.CarController
+    super().__init__(CP)
+
+  @staticmethod
+  def get_pid_accel_limits(CP, current_speed, cruise_speed):
+    if CP.carFingerprint == CAR.SUBARU_IMPREZA_2020 and CP.openpilotLongitudinalControl:
+      return impreza_2020.GasBrake.ACCEL_MIN, impreza_2020.GasBrake.ACCEL_MAX
+    return CarInterfaceBase.get_pid_accel_limits(CP, current_speed, cruise_speed)
 
   @staticmethod
   def _get_params(ret: structs.CarParams, candidate: CAR, fingerprint, car_fw, alpha_long, is_release, docs) -> structs.CarParams:
@@ -60,10 +73,8 @@ class CarInterface(CarInterfaceBase):
       ret.lateralTuning.pid.kpV, ret.lateralTuning.pid.kiV = [[0.2, 0.3], [0.02, 0.03]]
 
     elif candidate == CAR.SUBARU_IMPREZA_2020:
-      ret.lateralTuning.init('pid')
-      ret.lateralTuning.pid.kf = 0.00005
-      ret.lateralTuning.pid.kiBP, ret.lateralTuning.pid.kpBP = [[0., 14., 23.], [0., 14., 23.]]
-      ret.lateralTuning.pid.kpV, ret.lateralTuning.pid.kiV = [[0.045, 0.042, 0.20], [0.04, 0.035, 0.045]]
+      ret.lateralTuning.torque.latAccelFactor = impreza_2020.Steering.LAT_ACCEL_FACTOR
+      ret.lateralTuning.torque.friction = impreza_2020.Steering.FRICTION
 
     elif candidate == CAR.SUBARU_CROSSTREK_HYBRID:
       ret.steerActuatorDelay = 0.1
@@ -89,9 +100,9 @@ class CarInterface(CarInterfaceBase):
     else:
       raise ValueError(f"unknown car: {candidate}")
 
-    # TODO: the longitudinal limits need to be speed-dependent, so alpha long is disabled for now
-    # revert this in the PR that re-enables Subaru longitudinal: https://github.com/commaai/opendbc/pull/3689
-    ret.alphaLongitudinalAvailable = False
+    # comma has it off for every Subaru until the longitudinal limits depend on speed: https://github.com/commaai/opendbc/pull/3689
+    # For this one they do, here and in the panda
+    ret.alphaLongitudinalAvailable = candidate == CAR.SUBARU_IMPREZA_2020
     ret.openpilotLongitudinalControl = alpha_long and ret.alphaLongitudinalAvailable
 
     if ret.flags & SubaruFlags.GLOBAL_GEN2 and ret.openpilotLongitudinalControl:
@@ -99,6 +110,10 @@ class CarInterface(CarInterfaceBase):
 
     if ret.openpilotLongitudinalControl:
       ret.safetyConfigs[0].safetyParam |= SubaruSafetyFlags.LONG.value
+      ret.longitudinalActuatorDelay = impreza_2020.GasBrake.ACTUATOR_DELAY
+      ret.longitudinalTuning.kiBP = impreza_2020.GasBrake.KI_BP
+      ret.longitudinalTuning.kiV = impreza_2020.GasBrake.KI_V
+      ret.stopAccel = impreza_2020.GasBrake.STOP_ACCEL
 
     return ret
 
