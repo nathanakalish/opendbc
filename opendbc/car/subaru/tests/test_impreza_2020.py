@@ -777,6 +777,24 @@ class TestCameraOff(unittest.TestCase):
     self.assertGreater(beeps, 0)
 
 
+class TestSteeringLamp(unittest.TestCase):
+  """The cluster's lane keeping lamp says whether openpilot steers, which it can do without cruise, and not do with it"""
+
+  def test_green_only_while_it_steers(self):
+    for alpha_long in (False, True):
+      ci, packer = make_car(alpha_long=alpha_long), CANPacker(DBC[CAR.SUBARU_IMPREZA_2020][Bus.pt])
+      parser = CANParser(DBC[ci.CP.carFingerprint][Bus.pt], [("ES_LKAS_State", 10)], CanBus.main)
+      for enabled, steers in ((True, True), (True, False), (False, True), (False, False)):
+        CC = structs.CarControl()
+        CC.enabled, CC.latActive = enabled, steers
+        for i in range(30):
+          msgs = [packer.make_can_msg("CruiseControl", CanBus.main, {"COUNTER": i % 16, "Cruise_On": 1}),
+                  packer.make_can_msg("ES_LKAS_State", CanBus.camera, {"COUNTER": i % 16})]
+          ci.update([(int(i * DT_CTRL * 1e9), msgs)])
+          parser.update([(i, ci.apply(CC.as_reader(), i)[1])])
+        self.assertEqual(parser.vl["ES_LKAS_State"]["LKAS_Dash_State"] == 2, steers, (alpha_long, enabled, steers))
+
+
 class CameraSetSpeed:
   """The camera's set speed by the rules in low_set_speed.py: never under 20, a tap as the button comes up, 1 at a time held.
   Its message comes every 0.1 s."""

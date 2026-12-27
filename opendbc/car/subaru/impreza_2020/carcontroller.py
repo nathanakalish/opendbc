@@ -70,11 +70,11 @@ class CarController(CarControllerBase):
     return can_sends
 
   def update_stock_long(self, CC, CS) -> list:
-    """The cluster as comma has it, and the way to cancel EyeSight's cruise"""
+    """The way to cancel EyeSight's cruise, and the cluster as comma has it, but for its steering lamp: cruise can be on without the steering here"""
     can_sends, hud = [], CC.hudControl
     if self.frame % 10 == 0:
       can_sends.append(subarucan.create_es_dashstatus(self.packer, self.frame // 10, CS.es_dashstatus_msg, CC.enabled, False, CC.longActive, hud.leadVisible))
-      can_sends.append(subarucan.create_es_lkas_state(self.packer, self.frame // 10, CS.es_lkas_state_msg, CC.enabled or CC.latActive, hud.visualAlert,
+      can_sends.append(subarucan.create_es_lkas_state(self.packer, self.frame // 10, CS.es_lkas_state_msg, CC.latActive, hud.visualAlert,
                                                       hud.leftLaneVisible, hud.rightLaneVisible, hud.leftLaneDepart, hud.rightLaneDepart))
     if CC.cruiseControl.cancel:
       can_sends.append(subarucan.create_es_distance(self.packer, CS.es_distance_msg["COUNTER"] + 1, CS.es_distance_msg, CanBus.main, True))

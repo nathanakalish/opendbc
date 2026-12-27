@@ -143,7 +143,8 @@ static void update_counter(RxStatus *status, const CanMsgCheck *m, uint8_t count
   status->last_counter = counter;
 }
 
-// Steering with cruise off: for a safety mode that has it, while the car's main switch is on, openpilot says it is steering and the car's messages are fine.
+// Steering with cruise off: for a safety mode that has it, while the car's main switch is on, openpilot says the driver has the steering switched on (also
+// while it waits, for a turn with the blinker on or in park, and asks for none), and the car's messages are fine.
 // It is worked out from these for every steering command and never stored, so it can't outlast any of them. Gas and brakes always need controls_allowed.
 static bool get_steering_alone_allowed(void) {
   bool allowed = safety_setup.steering_alone && safety.acc_main_on && safety.heartbeat_steering;

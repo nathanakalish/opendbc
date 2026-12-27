@@ -208,7 +208,7 @@ static safety_config subaru_init(uint16_t param) {
 
   safety_setup.subaru_gen2 = GET_FLAG(param, SUBARU_PARAM_GEN2);
 
-  // both only for SUBARU_IMPREZA_2020, see opendbc/car/subaru/interface.py
+  // both only for SUBARU_IMPREZA_2020: LONG is set in opendbc/car/subaru/interface.py, STEERING_ALONE by openpilot when its setting is on
   const uint16_t SUBARU_PARAM_STEERING_ALONE = 8;
   safety_setup.steering_alone = GET_FLAG(param, SUBARU_PARAM_STEERING_ALONE) && !safety_setup.subaru_gen2;
 
