@@ -143,6 +143,18 @@ static void update_counter(RxStatus *status, const CanMsgCheck *m, uint8_t count
   status->last_counter = counter;
 }
 
+// Steering with cruise off: for a safety mode that has it, while the car's main switch is on, openpilot says it is steering and the car's messages are fine.
+// It is worked out from these for every steering command and never stored, so it can't outlast any of them. Gas and brakes always need controls_allowed.
+static bool get_steering_alone_allowed(void) {
+  bool allowed = safety_setup.steering_alone && safety.acc_main_on && safety.heartbeat_steering;
+  for (int i = 0; i < safety_setup.current_safety_config.rx_checks_len; i++) {
+    if (safety.rx_status[i].lagging || !is_msg_valid(i)) {
+      allowed = false;
+    }
+  }
+  return allowed;
+}
+
 static bool rx_msg_safety_check(const CANPacket_t *msg,
                                 const safety_config *cfg,
                                 const safety_hooks *hooks) {
@@ -372,7 +384,9 @@ static int set_hooks_copy(uint16_t mode, uint16_t param) {
   safety = (SafetyState){
     .heartbeat_engaged = safety.heartbeat_engaged,
     .heartbeat_engaged_mismatches = safety.heartbeat_engaged_mismatches,
+    .heartbeat_steering = safety.heartbeat_steering,
   };
+  safety_setup.steering_alone = false;  // each mode that has it sets it
 
   safety_config cfg = {0};
 
@@ -440,6 +454,11 @@ void safety_tick(void) {
 void safety_heartbeat(bool engaged) {
   safety_a.state.heartbeat_engaged = engaged;
   safety_b.state.heartbeat_engaged = engaged;
+}
+
+void safety_heartbeat_steering(bool steering) {
+  safety_a.state.heartbeat_steering = steering;
+  safety_b.state.heartbeat_steering = steering;
 }
 
 void safety_alternative_experience(int alt_exp) {

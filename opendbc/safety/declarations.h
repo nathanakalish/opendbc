@@ -249,6 +249,7 @@ uint32_t microsecond_timer_get(void);
 
 void safety_tick(void);
 void safety_heartbeat(bool engaged);
+void safety_heartbeat_steering(bool steering);
 void safety_heartbeat_check(void);
 void safety_alternative_experience(int alt_exp);
 
@@ -308,6 +309,7 @@ typedef struct {
   // state for controls_allowed timeout logic
   bool heartbeat_engaged;             // openpilot enabled, passed in heartbeat USB command
   uint32_t heartbeat_engaged_mismatches;  // count of mismatches between heartbeat_engaged and controls_allowed
+  bool heartbeat_steering;            // openpilot may steer with cruise off, passed in heartbeat USB command
 
   // for safety modes with angle steering control
   uint32_t rt_angle_msgs;
@@ -349,6 +351,7 @@ typedef struct {
   const safety_hooks *current_hooks;
   safety_config current_safety_config;
   int alternative_experience;
+  bool steering_alone;  // set by a safety mode that allows steering with cruise off, see get_steering_alone_allowed
 
   ChryslerPlatform chrysler_platform;
 
@@ -377,6 +380,7 @@ typedef struct {
   bool nissan_alt_eps;
 
   bool subaru_gen2;
+  bool subaru_longitudinal;
   bool subaru_pg_reversed_driver_torque;
 
   bool tesla_longitudinal;
