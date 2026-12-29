@@ -26,6 +26,15 @@ GAS_FRAMES = round(0.9 / DT_CTRL)  # after the gas. Too long is the safe side: i
 ENGAGE_FRAMES = round(0.5 / DT_CTRL)  # cruise comes on 0.06 s after the press
 
 
+def tapped(number: int, button: int, v_mph: float, gas: bool) -> int:
+  """The set speed after a tap. gas: the driver is on it, or was up to GAS_FRAMES ago"""
+  if button > 0:
+    return (number // STEP + 1) * STEP
+  if gas and v_mph > number:
+    return round(v_mph)
+  return max((-(-number // STEP) - 1) * STEP, LOWEST)
+
+
 class LowSetSpeed:
   def __init__(self):
     self.number = 0  # mph, by the rules above. The car's own while the two agree
@@ -40,14 +49,6 @@ class LowSetSpeed:
     self.set_speed: float | None = None  # mph, the speed when cruise was switched on, if it is to be set to that
     self.set_frames = 0
     self.gas_frames = GAS_FRAMES + 1  # since the driver was on the gas
-
-  def tap(self, button: int, v_mph: float, gas: bool) -> None:
-    if button < 0 and gas and v_mph > self.number:
-      self.number = round(v_mph)
-    elif button < 0:
-      self.number = max((-(-self.number // STEP) - 1) * STEP, LOWEST)
-    else:
-      self.number = (self.number // STEP + 1) * STEP
 
   def hold(self, button: int, car_number: int) -> None:
     moved = car_number - self.car_number
@@ -72,7 +73,7 @@ class LowSetSpeed:
         self.hold(self.button, car_number)
     else:
       if self.counts and not self.stepped:
-        self.tap(self.button, v_mph, gas)
+        self.number = tapped(self.number, self.button, v_mph, gas)
       self.button = None
       self.quiet_frames = 0
 

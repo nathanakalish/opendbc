@@ -32,6 +32,18 @@ MANUAL_GEARS = frozenset({129, *range(137, 137 + 8 * 8, 8)})
 MANUAL_GEAR_FRAMES = round(3.0 / DT_CTRL)
 
 
+class SetSpeedButtons:
+  """SET and RES, as they go down and come up"""
+  TYPES = {"Set": ButtonEvent.Type.decelCruise, "Resume": ButtonEvent.Type.accelCruise}
+
+  def __init__(self):
+    self.down = dict.fromkeys(self.TYPES, False)
+
+  def update(self, buttons) -> list[ButtonEvent]:
+    before, self.down = self.down, {name: buttons[name] == 1 for name in self.TYPES}
+    return [ButtonEvent(pressed=down, type=self.TYPES[name]) for name, down in self.down.items() if down != before[name]]
+
+
 class LaneKeepButton:
   """The button isn't on the bus. The camera answers it by turning its own lane keeping on or off, which LKAS_Dash_State shows (0 = off). It also shows 0 while
   the camera has switched itself off, its view blocked or with a fault: that isn't a press, and neither is coming back from it."""
@@ -62,6 +74,8 @@ class CarState(carstate.CarState):
     # with the gas and brakes openpilot's
     self.accel_long: float | None = None  # what the car's own accelerometer reads, None without a fresh one
     self.set_speed = 0.0  # in the cluster's unit
+    self.mph = True  # is that
+    self.set_speed_buttons = SetSpeedButtons()
     self.low_set_speed = LowSetSpeed()
     self.es_brake_sent = 0  # by carcontroller.py, in the last frame
     self.brake_touch_frames = 0
@@ -78,13 +92,16 @@ class CarState(carstate.CarState):
     if 0 < self.manual_gear_frames <= MANUAL_GEAR_FRAMES:
       ret.gearShifter = GearShifter.drive
 
+    events: list[ButtonEvent] = []
     dash = cp_cam.vl["ES_DashStatus"]
     if self.lane_keep_button.update(cp_cam.vl["ES_LKAS_State"]["LKAS_Dash_State"], bool(dash["Cruise_Soft_Disable"] or dash["Cruise_Fault"]),
                                     cp_cam.ts_nanos["ES_LKAS_State"]["LKAS_Dash_State"] > 0):
-      ret.buttonEvents = [ButtonEvent(pressed=True, type=ButtonEvent.Type.lkas)]
+      events.append(ButtonEvent(pressed=True, type=ButtonEvent.Type.lkas))
 
     if self.CP.openpilotLongitudinalControl:
+      events += self.set_speed_buttons.update(cp.vl["Cruise_Buttons"])
       self.update_long(ret, cp, cp_cam)
+    ret.buttonEvents = events  # once: what is in the old list is gone with a new one
     return ret
 
   def update_long(self, ret, cp, cp_cam) -> None:
@@ -96,7 +113,8 @@ class CarState(carstate.CarState):
     ret.cruiseState.standstill = False
 
     self.set_speed = cp_cam.vl["ES_DashStatus"]["Cruise_Set_Speed"]
-    if cp.vl["Dashlights"]["UNITS"] == 1:  # mph
+    self.mph = cp.vl["Dashlights"]["UNITS"] == 1
+    if self.mph:
       buttons = cp.vl["Cruise_Buttons"]
       self.set_speed = self.low_set_speed.update(ret.cruiseState.available, ret.cruiseState.enabled, buttons["Set"] == 1, buttons["Resume"] == 1,
                                                  int(self.set_speed), ret.vEgo, ret.gasPressed)

@@ -1,6 +1,7 @@
 """comma's Subaru controller with this car's steering guard and, with the gas and brakes openpilot's, gas_brake.py"""
 from opendbc.can import CANPacker
 from opendbc.car import Bus, DT_CTRL
+from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.lateral import apply_driver_steer_torque_limits, common_fault_avoidance
 from opendbc.car.subaru import subarucan
@@ -13,6 +14,14 @@ from opendbc.car.subaru.values import DBC, CanBus, CarControllerParams, SubaruFl
 LEAD_HOLD_FRAMES = int(1.0 / DT_CTRL)  # the model drops a distant lead for a few tenths of a second at a time, which would flicker its picture on the cluster
 # The camera beeps 0.3-0.4 s after it switches itself off and after it comes back. The message that goes with it isn't shown, so the beep is left out too
 CAMERA_OFF_BEEP_FRAMES = int(1.0 / DT_CTRL)
+NO_SET_SPEED = 60.0  # m/s. openpilot has a number far over any set speed for none
+
+
+def get_dash_set_speed(CC, CS) -> float:
+  """The number openpilot drives by, which may be another one than the car's. In the cluster's unit"""
+  if 0.0 < CC.hudControl.setSpeed < NO_SET_SPEED:
+    return round(CC.hudControl.setSpeed * (CV.MS_TO_MPH if CS.mph else CV.MS_TO_KPH))
+  return CS.set_speed
 
 
 class CarController(CarControllerBase):
@@ -59,8 +68,8 @@ class CarController(CarControllerBase):
       if camera_off != self.camera_off:
         self.camera_off, self.camera_off_frame = camera_off, self.frame
       cruise_on = CS.out.cruiseState.available
-      can_sends.append(messages.create_es_dashstatus(self.packer, self.frame // 10, CS.es_dashstatus_msg, CC, cruise_on, CS.set_speed, self.lead_hold > 0,
-                                                     command.brake_lamp or CS.out.brakePressed, CS.out.standstill))
+      can_sends.append(messages.create_es_dashstatus(self.packer, self.frame // 10, CS.es_dashstatus_msg, CC, cruise_on, get_dash_set_speed(CC, CS),
+                                                     self.lead_hold > 0, command.brake_lamp or CS.out.brakePressed, CS.out.standstill))
       can_sends.append(messages.create_es_lkas_state(self.packer, self.frame // 10, CS.es_lkas_state_msg, CC, cruise_on,
                                                      self.frame - self.camera_off_frame < CAMERA_OFF_BEEP_FRAMES))
     if self.frame % 5 == 0:

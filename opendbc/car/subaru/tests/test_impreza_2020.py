@@ -10,7 +10,8 @@ import numpy as np
 from opendbc.can import CANPacker, CANParser
 from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, Bus, DT_CTRL, gen_empty_fingerprint, structs
 from opendbc.car.subaru.impreza_2020 import carcontroller, carstate
-from opendbc.car.subaru.impreza_2020.carstate import BRAKE_CHECK_FRAMES, BRAKE_CHECK_MIN, MANUAL_GEAR_FRAMES, LaneKeepButton
+from opendbc.car.subaru.impreza_2020.carcontroller import get_dash_set_speed
+from opendbc.car.subaru.impreza_2020.carstate import BRAKE_CHECK_FRAMES, BRAKE_CHECK_MIN, MANUAL_GEAR_FRAMES, CarState, LaneKeepButton
 from opendbc.car.subaru.impreza_2020.gas_brake import (ACCEL_RATE_LIMIT, BRAKE_ONSET_FRAMES, BRAKE_ONSET_RATE, CORRECTION_DELAY, CORRECTION_GAIN,
                                                        CORRECTION_MAX, LAUNCH_ACCEL_MAX, RELEASE_ACCEL_MAX, RELEASE_HOLD_FRAMES, RIPPLE_CORRECTION,
                                                        RIPPLE_SLOPE, RIPPLE_SPEED_BP, RippleFilter)
@@ -995,8 +996,9 @@ class TestLowSetSpeed(unittest.TestCase):
     self.cancel()
     self.assertEqual(self.press(-1, 1.5), 14)
 
-  def _car(self, alpha_long, units):
-    ci = make_car(alpha_long=alpha_long)
+  def _car(self, alpha_long, units, openpilots=0.0):
+    """openpilots: the set speed it says it drives by, m/s"""
+    ci, self.buttons = make_car(alpha_long=alpha_long), []
     CP, packer = ci.CP, CANPacker(DBC[CAR.SUBARU_IMPREZA_2020][Bus.pt])
     camera, out = CameraSetSpeed(), None
     for i in range(400):
@@ -1009,9 +1011,11 @@ class TestLowSetSpeed(unittest.TestCase):
               packer.make_can_msg("Wheel_Speeds", CanBus.main, c | dict.fromkeys(("FL", "FR", "RL", "RR"), 12.0 * 1.60934)),
               packer.make_can_msg("ES_DashStatus", CanBus.camera, c | {"Cruise_Set_Speed": sent, "Cruise_On": 1})]
       out = ci.update([(int(i * DT_CTRL * 1e9), msgs)])
+      self.buttons += [(i, b.pressed, b.type) for b in out.buttonEvents]
     parser = CANParser(DBC[CP.carFingerprint][Bus.pt], [("ES_DashStatus", 10)], CanBus.main)
     CC = structs.CarControl()
     CC.enabled = CC.longActive = True
+    CC.hudControl.setSpeed = openpilots
     for i in range(20):
       _, can_sends = ci.apply(CC.as_reader(), i)
       parser.update([(i, can_sends)])
@@ -1021,6 +1025,29 @@ class TestLowSetSpeed(unittest.TestCase):
     speed, shown, sent = self._car(True, 1)
     self.assertAlmostEqual(speed, 10.0, delta=0.05)  # SET at 12, one tap down
     self.assertEqual((shown, sent), (10, 20))
+
+  def test_the_cluster_shows_what_openpilot_drives_by(self):
+    for number in range(5, 91):
+      self.assertEqual(self._dash(1, number / 2.2369362920544), number)
+    for number in (8, 50, 100, 145):
+      self.assertEqual(self._dash(0, number / 3.6), number)
+    for none in (0.0, -1 / 3.6, 255 / 3.6):  # openpilot's words for no set speed
+      self.assertEqual(self._dash(1, none), 35)
+    self.assertEqual(self._car(True, 1, openpilots=55 / 2.2369362920544)[1], 55)
+
+  @staticmethod
+  def _dash(units, openpilots):
+    CC, CS = structs.CarControl(), CarState(make_car().CP)
+    CC.hudControl.setSpeed, CS.mph, CS.set_speed = openpilots, units == 1, 35
+    return get_dash_set_speed(CC, CS)
+
+  def test_openpilot_hears_of_the_buttons(self):
+    SET = structs.CarState.ButtonEvent.Type.decelCruise
+    for units in (0, 1):
+      self._car(True, units)
+      self.assertEqual(self.buttons, [(100, True, SET), (110, False, SET), (250, True, SET), (260, False, SET)])
+    self._car(False, 1)
+    self.assertEqual(self.buttons, [])
 
   def test_stock_cruise_and_metric_are_as_before(self):
     speed, _, _ = self._car(False, 1)
@@ -1176,13 +1203,16 @@ class TestLaneKeepButton(unittest.TestCase):
     self.assertFalse(any(button.update(1, False, True) for _ in range(300)))
 
   def test_in_the_car(self):
-    ci, packer, seen = make_car(alpha_long=False), CANPacker(DBC[CAR.SUBARU_IMPREZA_2020][Bus.pt]), []
-    for i in range(600):
-      msgs = [packer.make_can_msg("ES_LKAS_State", CanBus.camera, {"LKAS_Dash_State": i < 300, "COUNTER": i % 16}),
-              packer.make_can_msg("ES_DashStatus", CanBus.camera, {"Cruise_Soft_Disable": 0, "COUNTER": i % 16})]
-      cs = ci.update([(int((i + 1) * DT_CTRL * 1e9), msgs)])
-      seen += [(i, b.pressed, b.type) for b in cs.buttonEvents]
-    self.assertEqual(seen, [(300, True, structs.CarState.ButtonEvent.Type.lkas)])
+    Type = structs.CarState.ButtonEvent.Type
+    for alpha_long in (False, True):
+      ci, packer, seen = make_car(alpha_long=alpha_long), CANPacker(DBC[CAR.SUBARU_IMPREZA_2020][Bus.pt]), []
+      for i in range(600):
+        msgs = [packer.make_can_msg("ES_LKAS_State", CanBus.camera, {"LKAS_Dash_State": i < 300, "COUNTER": i % 16}),
+                packer.make_can_msg("Cruise_Buttons", CanBus.main, {"Set": 300 <= i < 310, "COUNTER": i % 16}),
+                packer.make_can_msg("ES_DashStatus", CanBus.camera, {"Cruise_Soft_Disable": 0, "COUNTER": i % 16})]
+        cs = ci.update([(int((i + 1) * DT_CTRL * 1e9), msgs)])
+        seen += [(i, b.pressed, b.type) for b in cs.buttonEvents]
+      self.assertEqual(seen, [(300, True, Type.lkas)] + [(300, True, Type.decelCruise), (310, False, Type.decelCruise)] * alpha_long)
 
 
 class TestThePandaTakesIt(unittest.TestCase):
