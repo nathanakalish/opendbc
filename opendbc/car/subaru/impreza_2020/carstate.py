@@ -44,6 +44,26 @@ class SetSpeedButtons:
     return [ButtonEvent(pressed=down, type=self.TYPES[name]) for name, down in self.down.items() if down != before[name]]
 
 
+class DistanceButtons:
+  """The two for the follow distance aren't on the bus. The camera answers them with a distance of its own, 1 to 4 in ES_DashStatus. It is 0 with the main
+  switch off, and from the moment the camera has a fault, which it gets some time after openpilot has taken over the gas and brakes: then nobody hears of them.
+
+  openpilot has fewer steps, and a press past 1 or 4 doesn't show. So arriving at either end counts twice: from there every openpilot step can be reached."""
+  MORE, LESS = ButtonEvent.Type.gapAdjustCruise, ButtonEvent.Type.altButton2
+  ENDS = (1, 4)
+
+  def __init__(self):
+    self.distance = 0
+
+  def update(self, distance: int, camera_off: bool) -> list[ButtonEvent]:
+    """Only as they go down: comma's one button, which goes round, acts as it comes up"""
+    before, self.distance = self.distance, 0 if camera_off else distance
+    if 0 in (before, self.distance) or before == self.distance:
+      return []
+    pressed = ButtonEvent(pressed=True, type=self.MORE if self.distance > before else self.LESS)
+    return [pressed] * (2 if self.distance in self.ENDS else 1)
+
+
 class LaneKeepButton:
   """The button isn't on the bus. The camera answers it by turning its own lane keeping on or off, which LKAS_Dash_State shows (0 = off). It also shows 0 while
   the camera has switched itself off, its view blocked or with a fault: that isn't a press, and neither is coming back from it."""
@@ -76,6 +96,7 @@ class CarState(carstate.CarState):
     self.set_speed = 0.0  # in the cluster's unit
     self.mph = True  # is that
     self.set_speed_buttons = SetSpeedButtons()
+    self.distance_buttons = DistanceButtons()
     self.low_set_speed = LowSetSpeed()
     self.es_brake_sent = 0  # by carcontroller.py, in the last frame
     self.brake_touch_frames = 0
@@ -94,12 +115,14 @@ class CarState(carstate.CarState):
 
     events: list[ButtonEvent] = []
     dash = cp_cam.vl["ES_DashStatus"]
-    if self.lane_keep_button.update(cp_cam.vl["ES_LKAS_State"]["LKAS_Dash_State"], bool(dash["Cruise_Soft_Disable"] or dash["Cruise_Fault"]),
+    camera_off = bool(dash["Cruise_Soft_Disable"] or dash["Cruise_Fault"])
+    if self.lane_keep_button.update(cp_cam.vl["ES_LKAS_State"]["LKAS_Dash_State"], camera_off,
                                     cp_cam.ts_nanos["ES_LKAS_State"]["LKAS_Dash_State"] > 0):
       events.append(ButtonEvent(pressed=True, type=ButtonEvent.Type.lkas))
 
     if self.CP.openpilotLongitudinalControl:
       events += self.set_speed_buttons.update(cp.vl["Cruise_Buttons"])
+      events += self.distance_buttons.update(int(dash["Cruise_Distance"]), camera_off)
       self.update_long(ret, cp, cp_cam)
     ret.buttonEvents = events  # once: what is in the old list is gone with a new one
     return ret

@@ -11,7 +11,7 @@ from opendbc.can import CANPacker, CANParser
 from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, Bus, DT_CTRL, gen_empty_fingerprint, structs
 from opendbc.car.subaru.impreza_2020 import carcontroller, carstate
 from opendbc.car.subaru.impreza_2020.carcontroller import get_dash_set_speed
-from opendbc.car.subaru.impreza_2020.carstate import BRAKE_CHECK_FRAMES, BRAKE_CHECK_MIN, MANUAL_GEAR_FRAMES, CarState, LaneKeepButton
+from opendbc.car.subaru.impreza_2020.carstate import BRAKE_CHECK_FRAMES, BRAKE_CHECK_MIN, MANUAL_GEAR_FRAMES, CarState, DistanceButtons, LaneKeepButton
 from opendbc.car.subaru.impreza_2020.gas_brake import (ACCEL_RATE_LIMIT, BRAKE_ONSET_FRAMES, BRAKE_ONSET_RATE, CORRECTION_DELAY, CORRECTION_GAIN,
                                                        CORRECTION_MAX, LAUNCH_ACCEL_MAX, RELEASE_ACCEL_MAX, RELEASE_HOLD_FRAMES, RIPPLE_CORRECTION,
                                                        RIPPLE_SLOPE, RIPPLE_SPEED_BP, RippleFilter)
@@ -1169,6 +1169,33 @@ class SteerRig:
           out = self.torque, bool(dat[3] & 0x20), bool(self.safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, dat)))
           assert abs(actuators.torque * self.steer_max - self.torque) < 1
     return out
+
+
+class TestDistanceButtons(unittest.TestCase):
+  """The camera's follow distance, as recorded: main switch on, five times more, five times less"""
+  MORE, LESS = DistanceButtons.MORE, DistanceButtons.LESS
+
+  @staticmethod
+  def presses(*distances, off=()):
+    buttons = DistanceButtons()
+    return [[b.type for b in buttons.update(d, i in off)] for i, d in enumerate(distances)]
+
+  def test_there_and_back(self):
+    m, n = self.MORE, self.LESS
+    self.assertEqual(self.presses(0, 1, 1, 2, 2, 3, 4, 4, 3, 2, 1, 1), [[], [], [], [m], [], [m], [m, m], [], [n], [n], [n, n], []])
+
+  def test_the_camera_by_itself_is_none(self):
+    self.assertEqual(self.presses(0, 3, 0, 1, 0, 4), [[]] * 6)  # the main switch
+    self.assertEqual(self.presses(2, 2, 3, 3, 1, off=(2, 3)), [[]] * 5)  # its view blocked, or a fault
+
+  def test_in_the_car(self):
+    for alpha_long in (False, True):
+      ci, packer, seen = make_car(alpha_long=alpha_long), CANPacker(DBC[CAR.SUBARU_IMPREZA_2020][Bus.pt]), []
+      for i, distance in enumerate([0] * 50 + [1] * 50 + [2] * 50 + [3] * 50 + [2] * 50 + [0] * 50):
+        msgs = [packer.make_can_msg("ES_DashStatus", CanBus.camera, {"Cruise_Distance": distance, "Cruise_Fault": distance == 0, "COUNTER": i % 16})]
+        cs = ci.update([(int((i + 1) * DT_CTRL * 1e9), msgs)])
+        seen += [(i, b.pressed, b.type) for b in cs.buttonEvents]
+      self.assertEqual(seen, [(100, True, self.MORE), (150, True, self.MORE), (200, True, self.LESS)] if alpha_long else [])
 
 
 class TestLaneKeepButton(unittest.TestCase):
