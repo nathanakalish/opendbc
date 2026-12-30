@@ -1049,6 +1049,19 @@ class TestLowSetSpeed(unittest.TestCase):
     self._car(False, 1)
     self.assertEqual(self.buttons, [])
 
+  def test_the_cancel_button(self):
+    """As recorded: down, cruise off 0.03 s later, up after 0.2 s"""
+    ci, packer, seen = make_car(), CANPacker(DBC[CAR.SUBARU_IMPREZA_2020][Bus.pt]), []
+    self.assertEqual(packer.make_can_msg("Cruise_Buttons", CanBus.main, {"Cancel": 1})[1][5], 0b1000 << 2)
+    for i in range(60):
+      c = {"COUNTER": i % 16}
+      msgs = [packer.make_can_msg("Cruise_Buttons", CanBus.main, c | {"Cancel": 20 <= i < 40}),
+              packer.make_can_msg("CruiseControl", CanBus.main, c | {"Cruise_On": 1, "Cruise_Activated": i < 23})]
+      cs = ci.update([(int((i + 1) * DT_CTRL * 1e9), msgs)])
+      seen += [(i, b.pressed, b.type, cs.cruiseState.enabled) for b in cs.buttonEvents]
+    CANCEL = structs.CarState.ButtonEvent.Type.cancel
+    self.assertEqual(seen, [(20, True, CANCEL, True), (40, False, CANCEL, False)])
+
   def test_stock_cruise_and_metric_are_as_before(self):
     speed, _, _ = self._car(False, 1)
     self.assertAlmostEqual(speed, 20.0, delta=0.05)
