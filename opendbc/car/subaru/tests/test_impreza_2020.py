@@ -12,6 +12,7 @@ from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, Bus, DT_CTRL, gen_empty_fin
 from opendbc.car.subaru.impreza_2020 import carcontroller, carstate
 from opendbc.car.subaru.impreza_2020.carcontroller import get_dash_set_speed
 from opendbc.car.subaru.impreza_2020.carstate import BRAKE_CHECK_FRAMES, BRAKE_CHECK_MIN, MANUAL_GEAR_FRAMES, CarState, LaneKeepButton
+from opendbc.car.subaru.impreza_2020.cruise_taps import ANSWER_FRAMES, ENGAGED_FRAMES, HIGHEST, QUIET_FRAMES, TAP_FRAMES, TRIES, CruiseTaps, taps_needed
 from opendbc.car.subaru.impreza_2020.gas_brake import (ACCEL_RATE_LIMIT, BRAKE_ONSET_FRAMES, BRAKE_ONSET_RATE, CORRECTION_DELAY, CORRECTION_GAIN,
                                                        CORRECTION_MAX, LAUNCH_ACCEL_MAX, RELEASE_ACCEL_MAX, RELEASE_HOLD_FRAMES, RIPPLE_CORRECTION,
                                                        RIPPLE_SLOPE, RIPPLE_SPEED_BP, RippleFilter)
@@ -1006,6 +1007,7 @@ class TestLowSetSpeed(unittest.TestCase):
       sent = camera.step(button, 12.0, False)
       c = {"COUNTER": i % 16}
       msgs = [packer.make_can_msg("Cruise_Buttons", CanBus.main, c | {"Set": button < 0, "Resume": button > 0}),
+              packer.make_can_msg("ES_Distance", CanBus.camera, c | {"Cruise_Set": button < 0, "Cruise_Resume": button > 0}),
               packer.make_can_msg("CruiseControl", CanBus.main, c | {"Cruise_On": 1, "Cruise_Activated": camera.engaged}),
               packer.make_can_msg("Dashlights", CanBus.main, c | {"UNITS": units}),
               packer.make_can_msg("Wheel_Speeds", CanBus.main, c | dict.fromkeys(("FL", "FR", "RL", "RR"), 12.0 * 1.60934)),
@@ -1068,6 +1070,177 @@ class TestLowSetSpeed(unittest.TestCase):
     speed, shown, _ = self._car(True, 0)
     self.assertAlmostEqual(speed, 20 / 1.60934, delta=0.05)
     self.assertEqual(shown, 20)
+
+
+class TestCruiseTaps(unittest.TestCase):
+  """The car's own set speed is taken up with taps on RES that openpilot makes"""
+  def setUp(self):
+    self.taps, self.number, self.engaged, self.answers = CruiseTaps(), 35, True, True
+    self.down = 0
+
+  def run_for(self, frames: int, wanted: int, asked=False, stop=False, moving=True) -> list[dict]:
+    """20 Hz. The car counts a tap as RES comes up"""
+    out = []
+    for _ in range(frames):
+      sent = self.taps.update(wanted, self.number, self.engaged, moving, asked, stop)
+      res = sent.get("Cruise_Resume", int(asked))
+      if self.down and not res and self.answers and self.engaged:
+        self.number = min((self.number // 5 + 1) * 5, HIGHEST)
+      self.down = res
+      out.append(sent)
+    return out
+
+  def test_how_many(self):
+    for number, wanted, n in ((35, 55, 4), (35, 35, 0), (55, 40, 0), (42, 43, 1), (42, 45, 1), (42, 46, 2), (20, 90, 14), (88, 97, 1), (90, 97, 0)):
+      self.assertEqual(taps_needed(number, wanted), n, (number, wanted))
+
+  def test_up_to_what_is_needed(self):
+    out = self.run_for(60, 52)
+    res = [d["Cruise_Resume"] for d in out]
+    self.assertEqual(self.number, 55)
+    self.assertEqual(res[:ENGAGED_FRAMES - 1], [0] * (ENGAGED_FRAMES - 1), "the number is there by then")
+    first = res.index(1)
+    self.assertEqual(res[first:first + 4 * 2 * TAP_FRAMES], ([1] * TAP_FRAMES + [0] * TAP_FRAMES) * 4)
+    self.assertEqual(sum(res), 4 * TAP_FRAMES)
+    self.assertTrue(all(d["Cruise_Set"] == 0 for d in out))
+
+  def test_nothing_without_a_number_of_openpilots(self):
+    self.assertEqual(self.run_for(60, 0), [{}] * 60, "the driver's presses go through")
+    self.engaged = False
+    self.assertEqual(self.run_for(60, 55), [{}] * 60, "and with cruise off")
+
+  def test_the_drivers_presses_stay_out(self):
+    out = self.run_for(30, 35, asked=True)
+    self.assertTrue(all(d == {"Cruise_Set": 0, "Cruise_Resume": 0} for d in out))
+    self.assertEqual(self.number, 35)
+
+  def test_it_waits_for_the_driver(self):
+    self.run_for(40, 35)
+    self.run_for(3, 60)  # in the middle
+    self.assertFalse(any(d["Cruise_Resume"] for d in self.run_for(20, 60, stop=True)))
+    self.assertFalse(any(d["Cruise_Resume"] for d in self.run_for(QUIET_FRAMES - 1, 60)))
+    self.run_for(60, 60)
+    self.assertEqual(self.number, 60)
+    self.run_for(20, 65, asked=True)
+    self.assertEqual(self.number, 65, "a button that is held doesn't wait")
+    self.number = 35
+    self.assertFalse(any(d["Cruise_Resume"] for d in self.run_for(60, 60, moving=False)), "standing")
+
+  def test_a_tap_that_got_lost(self):
+    self.run_for(40, 35)
+    self.answers = False
+    self.run_for(2 * TAP_FRAMES + 1, 45)
+    self.answers = True
+    self.run_for(60, 45)
+    self.assertEqual(self.number, 45)
+    self.assertFalse(self.taps.failed)
+
+  def test_a_car_that_does_not_answer(self):
+    self.answers = False
+    out = self.run_for(200, 45)
+    self.assertTrue(self.taps.failed)
+    self.assertEqual(sum(d.get("Cruise_Resume", 0) for d in out), TRIES * 2 * TAP_FRAMES)
+    self.assertEqual(out[-1], {}, "from then on it is the driver's")
+    self.assertLess(TRIES * (4 * TAP_FRAMES + ANSWER_FRAMES), 60, "after 3 s at most")
+
+  def test_cruise_that_comes_on_because_of_a_tap(self):
+    for gone in range(1, 2 * TAP_FRAMES):
+      self.taps, self.engaged, self.number = CruiseTaps(), True, 35
+      self.run_for(40, 35)
+      self.run_for(gone, 60)
+      self.engaged = False  # cancel, a moment before openpilot could know
+      self.run_for(2, 60, stop=True)
+      self.engaged = True
+      out = self.run_for(3, 60)
+      self.assertTrue(all(d == {"Cruise_Set": 0, "Cruise_Resume": 0, "Cruise_Cancel": 1} for d in out), gone)
+      self.engaged = False
+      self.assertEqual(self.run_for(5, 60), [{}] * 5)
+      self.engaged = True  # the driver, later
+      self.assertFalse(any(d.get("Cruise_Cancel") for d in self.run_for(1, 60, asked=True) + self.run_for(40, 60)))
+
+  def test_the_driver_may_switch_it_on_right_after(self):
+    self.run_for(40, 35)
+    self.run_for(1, 60)
+    self.engaged = False
+    self.run_for(1, 60, stop=True)
+    self.run_for(2, 60, asked=True)
+    self.engaged = True
+    self.assertFalse(any(d.get("Cruise_Cancel") for d in self.run_for(40, 60)))
+
+  def test_the_set_speed_is_the_engine_computers(self):
+    """The camera counts the presses that the car doesn't get"""
+    ci, packer = make_car(), CANPacker(DBC[CAR.SUBARU_IMPREZA_2020][Bus.pt])
+    for engine, camera, expected in ((35, 60, 35), (60, 35, 60), (0, 40, 40)):
+      for i in range(80):
+        c = {"COUNTER": i % 16}
+        out = ci.update([(int((i + 1) * DT_CTRL * 1e9), [
+          packer.make_can_msg("CruiseControl", CanBus.main, c | {"Cruise_On": 1, "Cruise_Activated": 1}),
+          packer.make_can_msg("Cruise_Status", CanBus.main, c | {"Cruise_Set_Speed": 512 + engine}),
+          packer.make_can_msg("Dashlights", CanBus.main, c | {"UNITS": 1}),
+          packer.make_can_msg("ES_DashStatus", CanBus.camera, c | {"Cruise_Set_Speed": camera, "Cruise_On": 1})])])
+      self.assertAlmostEqual(out.cruiseState.speed * 2.23694, expected, delta=0.05)
+
+  def test_no_tap_together_with_openpilots_cancel(self):
+    ci = make_car()
+    ci.CS.out = structs.CarState(cruiseState=structs.CarState.CruiseState(enabled=True, available=True), vEgo=20.0)
+    ci.CS.engine_set_speed, ci.CS.wanted_set_speed = 35, 60
+    ci.CS.es_distance_msg = dict.fromkeys(("Cruise_Set", "Cruise_Resume", "Cruise_Cancel"), 0)
+    CC, seen = structs.CarControl(), 0
+    for i in range(60):
+      CC.cruiseControl.cancel = i >= 11
+      res = ci.CC.update_set_speed(CC, ci.CS)["Cruise_Resume"]
+      seen += res
+      self.assertFalse(res and i >= 11)
+    self.assertGreater(seen, 0)
+
+  def test_the_cars_number_as_recorded(self):
+    """Another bit is always set next to it: read with it, 25 mph would be 537, and the car could be driven past its number"""
+    for dat, number in (("da0a81010020d219", 25), ("5f0000000020d22a", 42), ("5d04e9040020d237", 55), ("2d0195080020d25a", 90), ("43008c0200205200", 0),
+                        ("e6056a0200201200", 0)):
+      ci = make_car()
+      ci.update([(int(1e7), [(0x241, bytes.fromhex(dat), CanBus.main)])])
+      self.assertEqual(ci.CS.engine_set_speed, number, dat)
+
+  def test_in_the_car(self):
+    """From the camera's message to the one the car gets, and the panda lets it pass"""
+    ci, packer = make_car(), CANPacker(DBC[CAR.SUBARU_IMPREZA_2020][Bus.pt])
+    parser = CANParser(DBC[CAR.SUBARU_IMPREZA_2020][Bus.pt], [("ES_Distance", 20)], CanBus.main)
+    safety = libsafety_py.libsafety
+    safety.set_safety_hooks(structs.CarParams.SafetyModel.subaru, int(SubaruSafetyFlags.LONG))
+    safety.init_tests()
+    safety.set_controls_allowed(True)
+    CC = structs.CarControl()
+    CC.enabled = CC.longActive = True
+    number, down, got, changes = 42, 0, [], []
+    for i in range(700):
+      c = {"COUNTER": i % 16}
+      button = 300 <= i < 315  # the driver taps SET
+      msgs = [packer.make_can_msg("CruiseControl", CanBus.main, c | {"Cruise_On": 1, "Cruise_Activated": 1}),
+              packer.make_can_msg("Cruise_Status", CanBus.main, c | {"Cruise_On": 1, "Cruise_Activated": 1, "Cruise_Set_Speed": 512 + number}),
+              packer.make_can_msg("Dashlights", CanBus.main, c | {"UNITS": 1}),
+              packer.make_can_msg("Wheel_Speeds", CanBus.main, c | dict.fromkeys(("FL", "FR", "RL", "RR"), 60.0)),
+              packer.make_can_msg("ES_DashStatus", CanBus.camera, c | {"Cruise_Set_Speed": number, "Cruise_On": 1}),
+              packer.make_can_msg("ES_Distance", CanBus.camera, c | {"Cruise_Set": button})]
+      ci.update([(int((i + 1) * DT_CTRL * 1e9), msgs)])
+      self.assertEqual(ci.CS.engine_set_speed, number)
+      ci.CS.wanted_set_speed = 0 if i >= 500 else 53
+      if i >= 500:  # without one of openpilot's
+        ci.CS.es_distance_msg["Cruise_Set"] = 1
+      _, sent = ci.apply(CC.as_reader(), i)
+      for addr, dat, bus in sent:
+        if addr == 0x221:
+          self.assertTrue(safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, dat)))
+          parser.update([(i, [(addr, dat, bus)])])
+          msg = parser.vl["ES_Distance"]
+          res = int(msg["Cruise_Resume"])
+          if down and not res:
+            number = (number // 5 + 1) * 5
+            changes.append(number)
+          down = res
+          got.append((i, int(msg["Cruise_Set"])))
+    self.assertEqual(changes, [45, 50, 55])
+    self.assertFalse(any(s for i, s in got if i < 500))
+    self.assertTrue(all(s for i, s in got if i >= 505))
 
 
 class TestGear(unittest.TestCase):
@@ -1221,7 +1394,7 @@ class TestLaneKeepButton(unittest.TestCase):
       ci, packer, seen = make_car(alpha_long=alpha_long), CANPacker(DBC[CAR.SUBARU_IMPREZA_2020][Bus.pt]), []
       for i in range(600):
         msgs = [packer.make_can_msg("ES_LKAS_State", CanBus.camera, {"LKAS_Dash_State": i < 300, "COUNTER": i % 16}),
-                packer.make_can_msg("Cruise_Buttons", CanBus.main, {"Set": 300 <= i < 310, "COUNTER": i % 16}),
+                packer.make_can_msg("ES_Distance", CanBus.camera, {"Cruise_Set": 300 <= i < 310, "COUNTER": i % 16}),
                 packer.make_can_msg("ES_DashStatus", CanBus.camera, {"Cruise_Soft_Disable": 0, "COUNTER": i % 16})]
         cs = ci.update([(int((i + 1) * DT_CTRL * 1e9), msgs)])
         seen += [(i, b.pressed, b.type) for b in cs.buttonEvents]

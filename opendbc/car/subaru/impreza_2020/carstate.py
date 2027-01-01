@@ -3,6 +3,7 @@ from opendbc.can import CANParser
 from opendbc.car import Bus, DT_CTRL, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.subaru import carstate
+from opendbc.car.subaru.impreza_2020.cruise_taps import CruiseTaps
 from opendbc.car.subaru.impreza_2020.low_set_speed import LowSetSpeed
 from opendbc.car.subaru.values import DBC, CanBus
 
@@ -32,15 +33,22 @@ MANUAL_GEARS = frozenset({129, *range(137, 137 + 8 * 8, 8)})
 MANUAL_GEAR_FRAMES = round(3.0 / DT_CTRL)
 
 
+ENGINE_SET_SPEED_MAX = 145  # km/h, or 90 mph. Anything more isn't a set speed
+
+
 class CruiseButtons:
-  """SET, RES and cancel, as they go down and come up. Cruise goes off 0.03 s after cancel goes down"""
+  """SET, RES and cancel, as they go down and come up. Cruise goes off 0.03 s after cancel goes down.
+
+  SET and RES are the camera's, who has them from the wheel: the car's own message shows what openpilot has made of them (cruise_taps.py). The same presses are
+  in both, 429 of 429, the camera's 0.06 s sooner and just as long"""
   TYPES = {"Set": ButtonEvent.Type.decelCruise, "Resume": ButtonEvent.Type.accelCruise, "Cancel": ButtonEvent.Type.cancel}
 
   def __init__(self):
     self.down = dict.fromkeys(self.TYPES, False)
 
-  def update(self, buttons) -> list[ButtonEvent]:
-    before, self.down = self.down, {name: buttons[name] == 1 for name in self.TYPES}
+  def update(self, camera, car) -> list[ButtonEvent]:
+    before = self.down
+    self.down = {"Set": camera["Cruise_Set"] == 1, "Resume": camera["Cruise_Resume"] == 1, "Cancel": car["Cancel"] == 1}
     return [ButtonEvent(pressed=down, type=self.TYPES[name]) for name, down in self.down.items() if down != before[name]]
 
 
@@ -77,6 +85,9 @@ class CarState(carstate.CarState):
     self.mph = True  # is that
     self.cruise_buttons = CruiseButtons()
     self.low_set_speed = LowSetSpeed()
+    self.cruise_taps = CruiseTaps()
+    self.engine_set_speed = 0  # the engine computer's own, which the car must not be driven past. In the cluster's unit
+    self.wanted_set_speed = 0  # mph, openpilot's, for cruise_taps.py. 0: it goes by the car's
     self.es_brake_sent = 0  # by carcontroller.py, in the last frame
     self.brake_touch_frames = 0
     self.brake_switch_seen = False
@@ -99,7 +110,7 @@ class CarState(carstate.CarState):
       events.append(ButtonEvent(pressed=True, type=ButtonEvent.Type.lkas))
 
     if self.CP.openpilotLongitudinalControl:
-      events += self.cruise_buttons.update(cp.vl["Cruise_Buttons"])
+      events += self.cruise_buttons.update(cp_cam.vl["ES_Distance"], cp.vl["Cruise_Buttons"])
       self.update_long(ret, cp, cp_cam)
     ret.buttonEvents = events  # once: what is in the old list is gone with a new one
     return ret
@@ -112,7 +123,10 @@ class CarState(carstate.CarState):
     # the camera's own cruise holding the car. It runs along blindly, and longcontrol would wait for it
     ret.cruiseState.standstill = False
 
-    self.set_speed = cp_cam.vl["ES_DashStatus"]["Cruise_Set_Speed"]
+    number = int(cp.vl["Cruise_Status"]["Cruise_Set_Speed"]) & 0xFF  # the DBC has it 12 bits long, but the one at 512 is always set
+    self.engine_set_speed = number if number <= ENGINE_SET_SPEED_MAX else 0
+    # the camera counts the wheel's buttons by itself: it has the driver's that cruise_taps.py keeps from the car, and not the ones made up
+    self.set_speed = self.engine_set_speed or cp_cam.vl["ES_DashStatus"]["Cruise_Set_Speed"]
     self.mph = cp.vl["Dashlights"]["UNITS"] == 1
     if self.mph:
       buttons = cp.vl["Cruise_Buttons"]
@@ -152,6 +166,7 @@ class CarState(carstate.CarState):
     parsers = carstate.CarState.get_can_parsers(CP)
     if CP.openpilotLongitudinalControl:
       # nan: they may be missing without the car's messages counting as invalid
-      extra = [("G_Sensor", float("nan")), ("Brake_Pressure_L_R", float("nan")), ("Cruise_Buttons", float("nan"))]
+      extra = [("G_Sensor", float("nan")), ("Brake_Pressure_L_R", float("nan")), ("Cruise_Buttons", float("nan")),
+               ("Cruise_Status", float("nan"))]
       parsers[Bus.pt] = CANParser(DBC[CP.carFingerprint][Bus.pt], extra, CanBus.main)
     return parsers

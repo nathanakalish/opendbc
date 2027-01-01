@@ -75,8 +75,15 @@ class CarController(CarControllerBase):
     if self.frame % 5 == 0:
       can_sends.append(messages.create_es_status(self.packer, self.frame // 5, CS.es_status_msg, CC.longActive, command))
       can_sends.append(messages.create_es_brake(self.packer, self.frame // 5, CS.es_brake_msg, CC.longActive, command))
-      can_sends.append(messages.create_es_distance(self.packer, self.frame // 5, CS.es_distance_msg, CC.cruiseControl.cancel, command))
+      can_sends.append(messages.create_es_distance(self.packer, self.frame // 5, self.update_set_speed(CC, CS), CC.cruiseControl.cancel, command))
     return can_sends
+
+  def update_set_speed(self, CC, CS) -> dict:
+    """The camera's message, with the car's set speed where openpilot needs it"""
+    msg, out = CS.es_distance_msg, CS.out
+    asked, stop = bool(msg["Cruise_Set"] or msg["Cruise_Resume"]), bool(msg["Cruise_Cancel"] or out.brakePressed or CC.cruiseControl.cancel)
+    wanted = CS.wanted_set_speed if CS.mph else 0
+    return {**msg, **CS.cruise_taps.update(wanted, CS.engine_set_speed, out.cruiseState.enabled, not out.standstill, asked, stop)}
 
   def update_stock_long(self, CC, CS) -> list:
     """The way to cancel EyeSight's cruise, and the cluster as comma has it, but for its steering lamp: cruise can be on without the steering here"""
