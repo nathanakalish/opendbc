@@ -229,6 +229,8 @@ class GasBrake:
       self.holding = self.holding or accel_req < 0.0
     hold = P.HOLD_BRAKE if stopping or self.holding else 0.0
     rate = at(slope, P.HOLD_BRAKE_RATE_BP, P.HOLD_BRAKE_RATE_V)
+    if not CS.out.standstill and slope < P.HOLD_BRAKE_RATE_BP[0]:
+      rate *= P.HOLD_BRAKE_ROLLING
     self.hold_brake = rate_limit(hold, self.hold_brake, -P.HOLD_BRAKE_RELEASE * DT_CTRL, rate * DT_CTRL)
     return hold
 

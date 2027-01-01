@@ -100,6 +100,7 @@ class GasBrake:
   HOLD_BRAKE_RATE_BP = [0.55, 1.05]  # m/s^2 of slope
   HOLD_BRAKE_RATE_V = [150.0, 500.0]  # counts per second
   HOLD_BRAKE_RELEASE = 1000.0  # counts per second
+  HOLD_BRAKE_ROLLING = 0.3  # of that rate while the wheels still turn: building it up then was a part of the grab as the car stops. Not on a steep hill
 
   # The accelerometer reads zero inside about 0.15 m/s^2 and some 0.1 short beyond that
   G_SENSOR_DEADBAND = 0.10
